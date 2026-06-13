@@ -21,6 +21,12 @@ export interface ShadowProvider {
   /** Nom affiché dans l'inventaire Shadow AI. */
   displayName: string;
   hosts: string[];
+  /**
+   * Endpoint(s) de conversation à inspecter pour capter le prompt (mode full).
+   * Si absent: shadow detection seulement (usage, pas de contenu).
+   * Le path de la requête doit matcher ce regex pour qu'on tente d'extraire le prompt.
+   */
+  conversationPath?: RegExp;
 }
 
 export const API_PROVIDERS: ApiProvider[] = [
@@ -34,8 +40,8 @@ export const API_PROVIDERS: ApiProvider[] = [
 ];
 
 export const SHADOW_PROVIDERS: ShadowProvider[] = [
-  { kind: "shadow", displayName: "Claude (web)", hosts: ["claude.ai"] },
-  { kind: "shadow", displayName: "ChatGPT (web)", hosts: ["chatgpt.com", "chat.openai.com"] },
+  { kind: "shadow", displayName: "Claude (web)", hosts: ["claude.ai"], conversationPath: /\/completion|\/chat_conversations\// },
+  { kind: "shadow", displayName: "ChatGPT (web)", hosts: ["chatgpt.com", "chat.openai.com"], conversationPath: /\/backend-api\/(f\/)?conversation/ },
   { kind: "shadow", displayName: "Gemini (web)", hosts: ["gemini.google.com"] },
   { kind: "shadow", displayName: "Perplexity", hosts: ["perplexity.ai", "www.perplexity.ai"] },
   { kind: "shadow", displayName: "Microsoft Copilot", hosts: ["copilot.microsoft.com"] },

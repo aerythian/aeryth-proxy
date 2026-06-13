@@ -8,6 +8,7 @@ import { logger } from "./logger.js";
 import { type Ca, certForHost } from "./tls/ca.js";
 import { matchHost, type Match } from "./providers/catalog.js";
 import { parseUsageFromJson, SseUsageAccumulator, type UsageMetadata } from "./providers/usageParser.js";
+import { extractWebPrompt } from "./providers/webPromptExtractor.js";
 import { IngestClient, type UsageEvent } from "./ingest.js";
 import { ModeController } from "./modeController.js";
 
@@ -78,11 +79,11 @@ export class MitmProxy {
       return;
     }
 
-    // Shadow AI: on logge l'usage de l'outil (metadata: host) mais on NE déchiffre PAS
-    // le contenu d'un service web tiers (proportionnalité RGPD) → tunnel + event shadow.
+    // Shadow AI (chatgpt.com, claude.ai...): MITM aussi. On émet toujours l'event shadow
+    // (usage). Le CONTENU n'est capté QUE si le mode est `full` ET que l'endpoint matche
+    // une conversation connue. Sinon: rien d'autre que l'usage (proportionnalité RGPD).
     if (match.kind === "shadow") {
-      this.recordShadow(host);
-      this.tunnel(clientSocket, head, host, port);
+      this.mitm(clientSocket, head, host, port, match);
       return;
     }
 
@@ -126,11 +127,11 @@ export class MitmProxy {
    * (key/cert résolus par SNICallback). Pré-wrapper en TLSSocket ici provoquerait un
    * double TLS et casserait le handshake — d'où l'usage de `emit("connection", rawSocket)`.
    */
-  private mitm(clientSocket: net.Socket, head: Buffer, host: string, port: number, match: Extract<Match, { kind: "api" }>): void {
+  private mitm(clientSocket: net.Socket, head: Buffer, host: string, port: number, match: Exclude<Match, { kind: "passthrough" }>): void {
     clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) clientSocket.unshift(head);
 
-    const httpsServer = this.getOrCreateTlsServer(host, port, match.provider.id);
+    const httpsServer = this.getOrCreateTlsServer(host, port, match);
     clientSocket.on("error", (err) => logger.debug({ err: err.message, host }, "client socket error"));
     httpsServer.emit("connection", clientSocket);
   }
@@ -138,7 +139,7 @@ export class MitmProxy {
   private readonly tlsServers = new Map<string, https.Server>();
 
   /** Un https.Server par host (réutilisé), avec son cert signé par la CA. */
-  private getOrCreateTlsServer(host: string, port: number, provider: import("./providers/catalog.js").ProviderId): https.Server {
+  private getOrCreateTlsServer(host: string, port: number, match: Exclude<Match, { kind: "passthrough" }>): https.Server {
     const existing = this.tlsServers.get(host);
     if (existing) return existing;
 
@@ -152,7 +153,7 @@ export class MitmProxy {
           cb(null, ctx);
         },
       },
-      (creq, cres) => this.handleInterceptedRequest(creq, cres, host, port, provider),
+      (creq, cres) => this.handleInterceptedRequest(creq, cres, host, port, match),
     );
     server.on("clientError", (err, sock) => {
       logger.debug({ err: err.message, host }, "tls clientError");
@@ -172,22 +173,31 @@ export class MitmProxy {
     cres: http.ServerResponse,
     host: string,
     port: number,
-    provider: import("./providers/catalog.js").ProviderId,
+    match: Exclude<Match, { kind: "passthrough" }>,
   ): void {
     const start = Date.now();
     const eventRef = randomUUID();
     const captureContent = this.modeCtrl.isContentCaptureEnabled();
+    const isApi = match.kind === "api";
+    const provider = isApi ? match.provider.id : null;
 
     const userId = (creq.headers["x-user-id"] as string | undefined) ?? null;
     const appSource = (creq.headers["x-app-source"] as string | undefined) ?? null;
 
-    // --- Capture conditionnelle du body requête (mode full uniquement) ---
+    // Shadow: ne s'intéresse au contenu que sur l'endpoint de conversation connu.
+    const reqPath = creq.url ?? "";
+    const isConversation =
+      match.kind === "shadow" && match.provider.conversationPath?.test(reqPath) === true;
+
+    // Capture du body requête:
+    //  - API en mode full → pour /classify
+    //  - Shadow sur endpoint conversation en mode full → pour extraire le prompt web
+    const wantBody = captureContent && (isApi || isConversation);
     const reqChunks: Buffer[] = [];
-    if (captureContent) {
+    if (wantBody) {
       creq.on("data", (c: Buffer) => reqChunks.push(c));
     }
 
-    // Forward au vrai provider.
     const upstreamReq = https.request(
       {
         host,
@@ -199,20 +209,35 @@ export class MitmProxy {
       },
       (upstreamRes) => {
         cres.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-
-        const contentType = String(upstreamRes.headers["content-type"] ?? "");
-        const isSse = contentType.includes("text/event-stream");
         const status = upstreamRes.statusCode ?? 0;
 
-        if (isSse) {
-          this.teeSse(upstreamRes, cres, provider, (usage) =>
-            this.finish(usage, { eventRef, provider, userId, appSource, host, start, status, captureContent, reqChunks, creq }),
-          );
-        } else {
-          this.teeJson(upstreamRes, cres, provider, (usage) =>
-            this.finish(usage, { eventRef, provider, userId, appSource, host, start, status, captureContent, reqChunks, creq }),
-          );
+        // Shadow: on ne parse pas l'usage tokens (pas l'API). On émet l'event shadow
+        // une fois (à la 1re requête du host) + contenu si conversation+full. On laisse
+        // passer la réponse sans tee de parsing.
+        if (match.kind === "shadow") {
+          upstreamRes.on("data", (c: Buffer) => cres.write(c));
+          upstreamRes.on("end", () => {
+            cres.end();
+            this.recordShadowOnce(host);
+            if (isConversation && wantBody && reqChunks.length > 0) {
+              const prompt = extractWebPrompt(host, Buffer.concat(reqChunks).toString("utf8"));
+              if (prompt) {
+                this.ingest.sendContent({ eventRef, userId, provider: null, model: host, requestBody: prompt });
+                logger.info({ host }, "web prompt capté (full)");
+              }
+            }
+          });
+          upstreamRes.on("error", () => cres.destroy());
+          return;
         }
+
+        // API: parsing usage (JSON ou SSE) comme avant.
+        const contentType = String(upstreamRes.headers["content-type"] ?? "");
+        const isSse = contentType.includes("text/event-stream");
+        const done = (usage: UsageMetadata): void =>
+          this.finish(usage, { eventRef, provider: provider!, userId, appSource, host, start, status, captureContent, reqChunks, creq });
+        if (isSse) this.teeSse(upstreamRes, cres, provider!, done);
+        else this.teeJson(upstreamRes, cres, provider!, done);
       },
     );
 
@@ -223,6 +248,16 @@ export class MitmProxy {
     });
 
     creq.pipe(upstreamReq);
+  }
+
+  /** Émet l'event shadow une seule fois par host et par fenêtre (évite le spam d'assets). */
+  private readonly shadowSeen = new Map<string, number>();
+  private recordShadowOnce(host: string): void {
+    const now = Date.now();
+    const last = this.shadowSeen.get(host) ?? 0;
+    if (now - last < 10_000) return; // throttle 10s
+    this.shadowSeen.set(host, now);
+    this.recordShadow(host);
   }
 
   /** Tee d'une réponse JSON: forward au client immédiatement + copie pour parsing. */

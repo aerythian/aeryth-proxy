@@ -1,0 +1,319 @@
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import { randomUUID } from "node:crypto";
+import type { Config } from "./config.js";
+import { logger } from "./logger.js";
+import { type Ca, certForHost } from "./tls/ca.js";
+import { matchHost, type Match } from "./providers/catalog.js";
+import { parseUsageFromJson, SseUsageAccumulator, type UsageMetadata } from "./providers/usageParser.js";
+import { IngestClient, type UsageEvent } from "./ingest.js";
+import { ModeController } from "./modeController.js";
+
+/**
+ * Forward proxy MITM.
+ *
+ * Flux:
+ *  1. Client envoie CONNECT host:443 → on répond 200, on prend la main sur le socket TLS.
+ *  2. On termine le TLS côté client avec un cert signé par notre CA (cert-per-host).
+ *  3. On classe le host (api LLM / shadow / passthrough).
+ *  4. On forward la requête au vrai provider, on tee la réponse pour extraire l'usage.
+ *  5. On POST l'event metadata (toujours) + le contenu (mode `full` seulement).
+ *
+ * Invariant absolu (fail-open): le trafic LLM n'est JAMAIS bloqué par une erreur de notre côté.
+ */
+export class MitmProxy {
+  private readonly server: http.Server;
+  private readonly ingest: IngestClient;
+
+  constructor(
+    private readonly cfg: Config,
+    private readonly ca: Ca,
+    private readonly modeCtrl: ModeController,
+  ) {
+    this.ingest = new IngestClient(cfg);
+    this.server = http.createServer((req, res) => this.handlePlainHttp(req, res));
+    this.server.on("connect", (req, socket, head) => this.handleConnect(req, socket as net.Socket, head));
+  }
+
+  listen(): void {
+    this.server.listen(this.cfg.port, () => {
+      logger.info({ port: this.cfg.port, mode: this.modeCtrl.mode }, "proxy listening");
+    });
+  }
+
+  close(): void {
+    this.server.close();
+  }
+
+  /** HTTP en clair (rare pour LLM, mais on passe-through proprement). */
+  private handlePlainHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const url = new URL(req.url ?? "", `http://${req.headers.host}`);
+    const proxyReq = http.request(
+      { hostname: url.hostname, port: url.port || 80, path: url.pathname + url.search, method: req.method, headers: req.headers },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      },
+    );
+    proxyReq.on("error", () => res.destroy());
+    req.pipe(proxyReq);
+  }
+
+  /** CONNECT (HTTPS): MITM si host IA connu, sinon tunnel TCP brut (passthrough). */
+  private handleConnect(req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer): void {
+    const [host, portStr] = (req.url ?? "").split(":");
+    const port = Number(portStr) || 443;
+    if (!host) {
+      clientSocket.destroy();
+      return;
+    }
+
+    const match = matchHost(host);
+
+    // Passthrough: on ne touche pas au trafic non-IA → tunnel TCP transparent.
+    if (match.kind === "passthrough") {
+      this.tunnel(clientSocket, head, host, port);
+      return;
+    }
+
+    // Shadow AI: on logge l'usage de l'outil (metadata: host) mais on NE déchiffre PAS
+    // le contenu d'un service web tiers (proportionnalité RGPD) → tunnel + event shadow.
+    if (match.kind === "shadow") {
+      this.recordShadow(host);
+      this.tunnel(clientSocket, head, host, port);
+      return;
+    }
+
+    // API LLM connue → MITM pour extraire l'usage.
+    this.mitm(clientSocket, head, host, port, match);
+  }
+
+  private recordShadow(host: string): void {
+    const event: UsageEvent = {
+      userId: null,
+      appSource: null,
+      provider: null,
+      toolStatus: "shadow",
+      model: null,
+      tokensIn: null,
+      tokensOut: null,
+      latencyMs: 0,
+      host,
+      ts: new Date().toISOString(),
+    };
+    this.ingest.sendEvent(event);
+    logger.info({ host }, "shadow AI tool detected");
+  }
+
+  /** Tunnel TCP transparent (aucune inspection). */
+  private tunnel(clientSocket: net.Socket, head: Buffer, host: string, port: number): void {
+    const upstream = net.connect(port, host, () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstream.destroy());
+  }
+
+  /**
+   * Intercepte le TLS client, déchiffre, forward au provider, extrait l'usage.
+   *
+   * On laisse `https.Server` faire LUI-MÊME le handshake TLS sur le socket TCP brut
+   * (key/cert résolus par SNICallback). Pré-wrapper en TLSSocket ici provoquerait un
+   * double TLS et casserait le handshake — d'où l'usage de `emit("connection", rawSocket)`.
+   */
+  private mitm(clientSocket: net.Socket, head: Buffer, host: string, port: number, match: Extract<Match, { kind: "api" }>): void {
+    clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head.length) clientSocket.unshift(head);
+
+    const httpsServer = this.getOrCreateTlsServer(host, port, match.provider.id);
+    clientSocket.on("error", (err) => logger.debug({ err: err.message, host }, "client socket error"));
+    httpsServer.emit("connection", clientSocket);
+  }
+
+  private readonly tlsServers = new Map<string, https.Server>();
+
+  /** Un https.Server par host (réutilisé), avec son cert signé par la CA. */
+  private getOrCreateTlsServer(host: string, port: number, provider: import("./providers/catalog.js").ProviderId): https.Server {
+    const existing = this.tlsServers.get(host);
+    if (existing) return existing;
+
+    const { key, cert } = certForHost(this.ca, host);
+    const server = https.createServer(
+      {
+        key,
+        cert,
+        SNICallback: (_servername, cb) => {
+          const ctx = tls.createSecureContext({ key, cert });
+          cb(null, ctx);
+        },
+      },
+      (creq, cres) => this.handleInterceptedRequest(creq, cres, host, port, provider),
+    );
+    server.on("clientError", (err, sock) => {
+      logger.debug({ err: err.message, host }, "tls clientError");
+      sock.destroy();
+    });
+    this.tlsServers.set(host, server);
+    return server;
+  }
+
+  /**
+   * Une requête HTTPS interceptée vers un provider LLM.
+   * - Capture le body requête SI mode `full` (sinon on ne le bufferise pas).
+   * - Forward au provider, tee la réponse pour parser l'usage (JSON ou SSE).
+   */
+  private handleInterceptedRequest(
+    creq: http.IncomingMessage,
+    cres: http.ServerResponse,
+    host: string,
+    port: number,
+    provider: import("./providers/catalog.js").ProviderId,
+  ): void {
+    const start = Date.now();
+    const eventRef = randomUUID();
+    const captureContent = this.modeCtrl.isContentCaptureEnabled();
+
+    const userId = (creq.headers["x-user-id"] as string | undefined) ?? null;
+    const appSource = (creq.headers["x-app-source"] as string | undefined) ?? null;
+
+    // --- Capture conditionnelle du body requête (mode full uniquement) ---
+    const reqChunks: Buffer[] = [];
+    if (captureContent) {
+      creq.on("data", (c: Buffer) => reqChunks.push(c));
+    }
+
+    // Forward au vrai provider.
+    const upstreamReq = https.request(
+      {
+        host,
+        port,
+        path: creq.url,
+        method: creq.method,
+        headers: { ...creq.headers, host },
+        servername: host,
+      },
+      (upstreamRes) => {
+        cres.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+
+        const contentType = String(upstreamRes.headers["content-type"] ?? "");
+        const isSse = contentType.includes("text/event-stream");
+        const status = upstreamRes.statusCode ?? 0;
+
+        if (isSse) {
+          this.teeSse(upstreamRes, cres, provider, (usage) =>
+            this.finish(usage, { eventRef, provider, userId, appSource, host, start, status, captureContent, reqChunks, creq }),
+          );
+        } else {
+          this.teeJson(upstreamRes, cres, provider, (usage) =>
+            this.finish(usage, { eventRef, provider, userId, appSource, host, start, status, captureContent, reqChunks, creq }),
+          );
+        }
+      },
+    );
+
+    upstreamReq.on("error", (err) => {
+      logger.warn({ err: err.message, host }, "upstream error");
+      if (!cres.headersSent) cres.writeHead(502);
+      cres.end();
+    });
+
+    creq.pipe(upstreamReq);
+  }
+
+  /** Tee d'une réponse JSON: forward au client immédiatement + copie pour parsing. */
+  private teeJson(
+    upstreamRes: http.IncomingMessage,
+    cres: http.ServerResponse,
+    provider: import("./providers/catalog.js").ProviderId,
+    done: (usage: UsageMetadata) => void,
+  ): void {
+    const chunks: Buffer[] = [];
+    upstreamRes.on("data", (c: Buffer) => {
+      cres.write(c); // client d'abord, latence minimale
+      chunks.push(c);
+    });
+    upstreamRes.on("end", () => {
+      cres.end();
+      let usage: UsageMetadata = { model: null, tokensIn: null, tokensOut: null };
+      try {
+        usage = parseUsageFromJson(provider, JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        /* corps non-JSON ou erreur → usage vide, on logge quand même l'event */
+      }
+      done(usage);
+    });
+    upstreamRes.on("error", () => cres.destroy());
+  }
+
+  /** Tee d'un flux SSE: forward chaque chunk immédiatement + accumulation de l'usage. */
+  private teeSse(
+    upstreamRes: http.IncomingMessage,
+    cres: http.ServerResponse,
+    provider: import("./providers/catalog.js").ProviderId,
+    done: (usage: UsageMetadata) => void,
+  ): void {
+    const acc = new SseUsageAccumulator(provider);
+    upstreamRes.on("data", (c: Buffer) => {
+      cres.write(c); // forward sans délai — le flux client n'est jamais retardé
+      acc.push(c.toString("utf8"));
+    });
+    upstreamRes.on("end", () => {
+      cres.end();
+      done(acc.result());
+    });
+    upstreamRes.on("error", () => cres.destroy());
+  }
+
+  /** Émet l'event metadata + (mode full) le contenu. */
+  private finish(
+    usage: UsageMetadata,
+    ctx: {
+      eventRef: string;
+      provider: import("./providers/catalog.js").ProviderId;
+      userId: string | null;
+      appSource: string | null;
+      host: string;
+      start: number;
+      status: number;
+      captureContent: boolean;
+      reqChunks: Buffer[];
+      creq: http.IncomingMessage;
+    },
+  ): void {
+    const event: UsageEvent = {
+      userId: ctx.userId,
+      appSource: ctx.appSource,
+      provider: ctx.provider,
+      toolStatus: "approved",
+      model: usage.model,
+      tokensIn: usage.tokensIn,
+      tokensOut: usage.tokensOut,
+      latencyMs: Date.now() - ctx.start,
+      host: ctx.host,
+      ts: new Date().toISOString(),
+    };
+    this.ingest.sendEvent(event);
+
+    // Anomalie: réponse 200 mais aucun token parsé → format provider peut-être changé.
+    if (ctx.status === 200 && usage.tokensIn === null && usage.tokensOut === null) {
+      logger.warn({ provider: ctx.provider, host: ctx.host }, "usage non parsé sur 200 (format changé?)");
+    }
+
+    // Mode full: on envoie le prompt complet au backend (→ Pinecone embedding + Postgres chiffré).
+    // En mode rgpd, reqChunks est vide (jamais bufferisé) → rien ne part.
+    if (ctx.captureContent && ctx.reqChunks.length > 0) {
+      this.ingest.sendContent({
+        eventRef: ctx.eventRef,
+        userId: ctx.userId,
+        provider: ctx.provider,
+        model: usage.model,
+        requestBody: Buffer.concat(ctx.reqChunks).toString("utf8"),
+      });
+    }
+  }
+}

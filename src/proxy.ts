@@ -3,6 +3,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import { randomUUID, createHash } from "node:crypto";
+import { gunzipSync, brotliDecompressSync, inflateSync } from "node:zlib";
 import type { Config } from "./config.js";
 import { logger } from "./logger.js";
 import { type Ca, certForHost } from "./tls/ca.js";
@@ -304,6 +305,22 @@ export class MitmProxy {
     this.recordShadow(host, label);
   }
 
+  /**
+   * Décompresse un body selon Content-Encoding. Renvoie le buffer brut si pas
+   * d'encodage ou si la décompression échoue (best-effort, jamais throw).
+   */
+  private decode(buf: Buffer, encoding: string | undefined): Buffer {
+    const enc = (encoding ?? "").toLowerCase().trim();
+    try {
+      if (enc === "gzip") return gunzipSync(buf);
+      if (enc === "br") return brotliDecompressSync(buf);
+      if (enc === "deflate") return inflateSync(buf);
+    } catch {
+      /* décompression ratée → on retombe sur le brut */
+    }
+    return buf;
+  }
+
   /** Tee d'une réponse JSON: forward au client immédiatement + copie pour parsing. */
   private teeJson(
     upstreamRes: http.IncomingMessage,
@@ -312,15 +329,17 @@ export class MitmProxy {
     done: (usage: UsageMetadata) => void,
   ): void {
     const chunks: Buffer[] = [];
+    const encoding = upstreamRes.headers["content-encoding"] as string | undefined;
     upstreamRes.on("data", (c: Buffer) => {
-      cres.write(c); // client d'abord, latence minimale
+      cres.write(c); // client d'abord, latence minimale (bytes bruts, encodage intact)
       chunks.push(c);
     });
     upstreamRes.on("end", () => {
       cres.end();
       let usage: UsageMetadata = { model: null, tokensIn: null, tokensOut: null };
       try {
-        usage = parseUsageFromJson(provider, JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        const body = this.decode(Buffer.concat(chunks), encoding).toString("utf8");
+        usage = parseUsageFromJson(provider, JSON.parse(body));
       } catch {
         /* corps non-JSON ou erreur → usage vide, on logge quand même l'event */
       }
@@ -329,20 +348,30 @@ export class MitmProxy {
     upstreamRes.on("error", () => cres.destroy());
   }
 
-  /** Tee d'un flux SSE: forward chaque chunk immédiatement + accumulation de l'usage. */
+  /**
+   * Tee d'un flux SSE: forward chaque chunk immédiatement au client (bytes bruts).
+   * Si la réponse est compressée (content-encoding), on ne peut pas parser le SSE
+   * en streaming → on bufferise la copie, décompresse à la fin, puis parse d'un coup.
+   * Sinon, parsing incrémental classique.
+   */
   private teeSse(
     upstreamRes: http.IncomingMessage,
     cres: http.ServerResponse,
     provider: import("./providers/catalog.js").ProviderId,
     done: (usage: UsageMetadata) => void,
   ): void {
+    const encoding = (upstreamRes.headers["content-encoding"] as string | undefined) ?? "";
+    const compressed = ["gzip", "br", "deflate"].includes(encoding.toLowerCase().trim());
     const acc = new SseUsageAccumulator(provider);
+    const chunks: Buffer[] = [];
     upstreamRes.on("data", (c: Buffer) => {
       cres.write(c); // forward sans délai — le flux client n'est jamais retardé
-      acc.push(c.toString("utf8"));
+      if (compressed) chunks.push(c);
+      else acc.push(c.toString("utf8"));
     });
     upstreamRes.on("end", () => {
       cres.end();
+      if (compressed) acc.push(this.decode(Buffer.concat(chunks), encoding).toString("utf8"));
       done(acc.result());
     });
     upstreamRes.on("error", () => cres.destroy());

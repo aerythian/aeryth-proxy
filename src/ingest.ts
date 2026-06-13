@@ -6,7 +6,7 @@ import { logger } from "./logger.js";
 export interface UsageEvent {
   userId: string | null;
   appSource: string | null;
-  provider: ProviderId | null;
+  provider: ProviderId | string | null;
   toolStatus: "approved" | "shadow" | "unknown";
   model: string | null;
   tokensIn: number | null;
@@ -24,7 +24,8 @@ export interface UsageEvent {
 export interface ContentPayload {
   eventRef: string; // corrélation avec l'event metadata
   userId: string | null;
-  provider: ProviderId | null;
+  // ProviderId pour une API connue, ou label shadow (ex: "ChatGPT (web)").
+  provider: ProviderId | string | null;
   model: string | null;
   requestBody: string; // prompt complet
 }
@@ -35,6 +36,60 @@ export interface ContentPayload {
  */
 export class IngestClient {
   constructor(private readonly cfg: Config) {}
+
+  // Cache IP → userId (évite un appel backend par requête). TTL 60s.
+  private readonly deviceCache = new Map<string, { userId: string; at: number }>();
+
+  /**
+   * Résout une IP source → identifiant de poste via le backend (table devices).
+   * Cache 60s. Fallback: l'IP elle-même si le backend ne répond pas.
+   */
+  async resolveUserId(ip: string | null): Promise<string | null> {
+    if (!ip) return null;
+    const cached = this.deviceCache.get(ip);
+    if (cached && Date.now() - cached.at < 60_000) return cached.userId;
+    try {
+      const url = `${this.cfg.backendDevicesUrl}?ip=${encodeURIComponent(ip)}`;
+      const res = await fetch(url, {
+        headers: { authorization: `Bearer ${this.cfg.ingestToken}` },
+        signal: AbortSignal.timeout(this.cfg.ingestTimeoutMs),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { userId?: string };
+        const userId = data.userId ?? ip;
+        this.deviceCache.set(ip, { userId, at: Date.now() });
+        return userId;
+      }
+    } catch {
+      /* fail-open: fallback IP */
+    }
+    return ip;
+  }
+
+  // Cache hash → userId.
+  private readonly keyCache = new Map<string, { userId: string | null; at: number }>();
+
+  /** Résout une empreinte SHA-256 de clé API → employé. null si inconnue. Cache 60s. */
+  async resolveKeyUserId(keySha256: string): Promise<string | null> {
+    const cached = this.keyCache.get(keySha256);
+    if (cached && Date.now() - cached.at < 60_000) return cached.userId;
+    try {
+      const url = `${this.cfg.backendKeyUrl}?hash=${keySha256}`;
+      const res = await fetch(url, {
+        headers: { authorization: `Bearer ${this.cfg.ingestToken}` },
+        signal: AbortSignal.timeout(this.cfg.ingestTimeoutMs),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { userId?: string | null };
+        const userId = data.userId ?? null;
+        this.keyCache.set(keySha256, { userId, at: Date.now() });
+        return userId;
+      }
+    } catch {
+      /* fail-open */
+    }
+    return null;
+  }
 
   sendEvent(event: UsageEvent): void {
     void this.post(this.cfg.backendEventsUrl, event, "event");

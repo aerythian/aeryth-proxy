@@ -2,7 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import type { Config } from "./config.js";
 import { logger } from "./logger.js";
 import { type Ca, certForHost } from "./tls/ca.js";
@@ -11,6 +11,17 @@ import { parseUsageFromJson, SseUsageAccumulator, type UsageMetadata } from "./p
 import { extractWebPrompt } from "./providers/webPromptExtractor.js";
 import { IngestClient, type UsageEvent } from "./ingest.js";
 import { ModeController } from "./modeController.js";
+
+/** Extrait la clé API d'une requête (Authorization: Bearer, ou x-api-key). null sinon. */
+function extractApiKey(headers: http.IncomingHttpHeaders): string | null {
+  const auth = headers["authorization"];
+  if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim() || null;
+  }
+  const xkey = headers["x-api-key"];
+  if (typeof xkey === "string" && xkey.trim()) return xkey.trim();
+  return null;
+}
 
 /**
  * Forward proxy MITM.
@@ -91,11 +102,11 @@ export class MitmProxy {
     this.mitm(clientSocket, head, host, port, match);
   }
 
-  private recordShadow(host: string): void {
+  private recordShadow(host: string, label: string | null = null): void {
     const event: UsageEvent = {
       userId: null,
       appSource: null,
-      provider: null,
+      provider: label,
       toolStatus: "shadow",
       model: null,
       tokensIn: null,
@@ -181,8 +192,17 @@ export class MitmProxy {
     const isApi = match.kind === "api";
     const provider = isApi ? match.provider.id : null;
 
-    const userId = (creq.headers["x-user-id"] as string | undefined) ?? null;
+    const headerUserId = (creq.headers["x-user-id"] as string | undefined) ?? null;
     const appSource = (creq.headers["x-app-source"] as string | undefined) ?? null;
+
+    // Chaîne d'identification (priorité décroissante):
+    //  1. header X-User-Id (auth réseau amont)
+    //  2. clé API (SHA-256) → employé   (clés par-employé)
+    //  3. IP source → poste              (table devices)
+    //  4. IP brute                        (fallback traçable)
+    const srcIp = (creq.socket.remoteAddress ?? "").replace(/^::ffff:/, "") || null;
+    const apiKey = extractApiKey(creq.headers);
+    const userIdP: Promise<string | null> = this.resolveIdentity(headerUserId, apiKey, srcIp);
 
     // Shadow: ne s'intéresse au contenu que sur l'endpoint de conversation connu.
     const reqPath = creq.url ?? "";
@@ -218,12 +238,19 @@ export class MitmProxy {
           upstreamRes.on("data", (c: Buffer) => cres.write(c));
           upstreamRes.on("end", () => {
             cres.end();
-            this.recordShadowOnce(host);
+            const label = match.kind === "shadow" ? match.provider.displayName : null;
+            this.recordShadowOnce(host, label);
             if (isConversation && wantBody && reqChunks.length > 0) {
-              const prompt = extractWebPrompt(host, Buffer.concat(reqChunks).toString("utf8"));
+              const raw = Buffer.concat(reqChunks).toString("utf8");
+              const prompt = extractWebPrompt(host, raw);
               if (prompt) {
-                this.ingest.sendContent({ eventRef, userId, provider: null, model: host, requestBody: prompt });
+                void userIdP.then((userId) => {
+                  this.ingest.sendContent({ eventRef, userId, provider: label, model: host, requestBody: prompt });
+                });
                 logger.info({ host }, "web prompt capté (full)");
+              } else {
+                // Format inconnu → log debug du body (tronqué) pour ajuster l'extracteur d'un nouvel outil.
+                logger.debug({ host, bodyStart: raw.slice(0, 400) }, "conversation non extraite");
               }
             }
           });
@@ -234,8 +261,11 @@ export class MitmProxy {
         // API: parsing usage (JSON ou SSE) comme avant.
         const contentType = String(upstreamRes.headers["content-type"] ?? "");
         const isSse = contentType.includes("text/event-stream");
-        const done = (usage: UsageMetadata): void =>
-          this.finish(usage, { eventRef, provider: provider!, userId, appSource, host, start, status, captureContent, reqChunks, creq });
+        const done = (usage: UsageMetadata): void => {
+          void userIdP.then((userId) =>
+            this.finish(usage, { eventRef, provider: provider!, userId, appSource, host, start, status, captureContent, reqChunks, creq }),
+          );
+        };
         if (isSse) this.teeSse(upstreamRes, cres, provider!, done);
         else this.teeJson(upstreamRes, cres, provider!, done);
       },
@@ -250,14 +280,28 @@ export class MitmProxy {
     creq.pipe(upstreamReq);
   }
 
+  /**
+   * Résout l'identité selon la priorité: header → clé API (hash) → IP → IP brute.
+   * Tout est fail-open (fallback vers le niveau suivant si une résolution échoue).
+   */
+  private async resolveIdentity(headerUserId: string | null, apiKey: string | null, srcIp: string | null): Promise<string | null> {
+    if (headerUserId) return headerUserId;
+    if (apiKey) {
+      const hash = createHash("sha256").update(apiKey).digest("hex");
+      const byKey = await this.ingest.resolveKeyUserId(hash);
+      if (byKey) return byKey;
+    }
+    return this.ingest.resolveUserId(srcIp);
+  }
+
   /** Émet l'event shadow une seule fois par host et par fenêtre (évite le spam d'assets). */
   private readonly shadowSeen = new Map<string, number>();
-  private recordShadowOnce(host: string): void {
+  private recordShadowOnce(host: string, label: string | null = null): void {
     const now = Date.now();
     const last = this.shadowSeen.get(host) ?? 0;
     if (now - last < 10_000) return; // throttle 10s
     this.shadowSeen.set(host, now);
-    this.recordShadow(host);
+    this.recordShadow(host, label);
   }
 
   /** Tee d'une réponse JSON: forward au client immédiatement + copie pour parsing. */

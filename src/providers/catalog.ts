@@ -45,7 +45,7 @@ export const SHADOW_PROVIDERS: ShadowProvider[] = [
   { kind: "shadow", displayName: "Gemini (web)", hosts: ["gemini.google.com"] },
   { kind: "shadow", displayName: "Perplexity", hosts: ["perplexity.ai", "www.perplexity.ai"] },
   { kind: "shadow", displayName: "Microsoft Copilot", hosts: ["copilot.microsoft.com"] },
-  { kind: "shadow", displayName: "Mistral (web)", hosts: ["chat.mistral.ai"] },
+  { kind: "shadow", displayName: "Mistral (web)", hosts: ["chat.mistral.ai", "mistral.ai", "api.mistral.ai"], conversationPath: /\/api\/chat$/ },
 ];
 
 export type Match =

@@ -57,5 +57,38 @@ export function extractWebPrompt(host: string, body: string): string | null {
     }
   }
 
+  // Mistral web (/api/chat): { chatId, messageInput: [{ type:"text", text:"..." }] }.
+  if (host.includes("mistral.ai")) {
+    // messageInput peut être un tableau de blocs {type:"text", text} ou une string.
+    if (Array.isArray(b.messageInput)) {
+      const text = b.messageInput
+        .map((x) => (x && typeof x === "object" ? (x as Record<string, unknown>).text : x))
+        .filter((t): t is string => typeof t === "string")
+        .join("\n")
+        .trim();
+      if (text) return text;
+    }
+    if (typeof b.messageInput === "string" && b.messageInput.trim()) return b.messageInput.trim();
+    if (typeof b.message === "string" && b.message.trim()) return b.message.trim();
+    const messages = b.messages;
+    if (Array.isArray(messages)) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i] as Record<string, unknown> | null;
+        if (m?.role === "user") {
+          const c = m.content;
+          if (typeof c === "string" && c.trim()) return c.trim();
+          if (Array.isArray(c)) {
+            const text = c
+              .map((x) => (x && typeof x === "object" ? (x as Record<string, unknown>).text : x))
+              .filter((t): t is string => typeof t === "string")
+              .join("\n")
+              .trim();
+            if (text) return text;
+          }
+        }
+      }
+    }
+  }
+
   return null;
 }

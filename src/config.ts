@@ -26,6 +26,12 @@ const ConfigSchema = z.object({
   /** Backend NestJS: endpoint d'analyse de contenu (mode full uniquement). */
   backendClassifyUrl: z.string().url().default("http://backend:3000/api/content/classify"),
 
+  /** Backend NestJS: résolution IP source → identifiant de poste. */
+  backendDevicesUrl: z.string().url().default("http://backend:3000/api/devices/resolve"),
+
+  /** Backend NestJS: résolution empreinte clé API → employé. */
+  backendKeyUrl: z.string().url().default("http://backend:3000/api/devices/resolve-key"),
+
   /**
    * Endpoint pour récupérer le mode effectif à chaud (kill switch FR13).
    * Le proxy poll cet endpoint; si null, le mode est figé à `mode`.
@@ -56,6 +62,8 @@ export function loadConfig(): Config {
     mode: process.env.PROXY_MODE,
     backendEventsUrl: process.env.BACKEND_EVENTS_URL,
     backendClassifyUrl: process.env.BACKEND_CLASSIFY_URL,
+    backendDevicesUrl: process.env.BACKEND_DEVICES_URL,
+    backendKeyUrl: process.env.BACKEND_KEY_URL,
     backendModeUrl: process.env.BACKEND_MODE_URL,
     modePollIntervalMs: process.env.MODE_POLL_INTERVAL_MS,
     ingestToken: process.env.INGEST_TOKEN,

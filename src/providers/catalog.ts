@@ -42,9 +42,31 @@ export const API_PROVIDERS: ApiProvider[] = [
 export const SHADOW_PROVIDERS: ShadowProvider[] = [
   { kind: "shadow", displayName: "Claude (web)", hosts: ["claude.ai"], conversationPath: /\/completion|\/chat_conversations\// },
   { kind: "shadow", displayName: "ChatGPT (web)", hosts: ["chatgpt.com", "chat.openai.com"], conversationPath: /\/backend-(api|anon)\/(f\/)?conversation$/ },
-  { kind: "shadow", displayName: "Gemini (web)", hosts: ["gemini.google.com"] },
-  { kind: "shadow", displayName: "Perplexity", hosts: ["perplexity.ai", "www.perplexity.ai"] },
-  { kind: "shadow", displayName: "Microsoft Copilot", hosts: ["copilot.microsoft.com"] },
+  // Gemini web: l'UI poste sur un endpoint "batchexecute" (RPC StreamGenerate).
+  // Le host de l'API n'est pas gemini.google.com mais clients6/google.com.
+  {
+    kind: "shadow",
+    displayName: "Gemini (web)",
+    hosts: ["gemini.google.com", "clients6.google.com"],
+    // SEUL StreamGenerate porte le prompt (assistant.lamda.BardFrontendService).
+    // Les autres RPC batchexecute = télémétrie/flags/locale → bruit, à exclure.
+    conversationPath: /StreamGenerate|GenerateContent/i,
+  },
+  // Perplexity web: requête vers /rest/sse/perplexity_ask (SSE) ou socket.io.
+  {
+    kind: "shadow",
+    displayName: "Perplexity",
+    hosts: ["perplexity.ai", "www.perplexity.ai"],
+    conversationPath: /perplexity_ask|\/rest\/.*\/(ask|search)|\/api\/.*chat/i,
+  },
+  // Copilot web: en grande partie WebSocket (tunnelisé, non parsable). On tente quand
+  // même les requêtes HTTP de conversation si présentes.
+  {
+    kind: "shadow",
+    displayName: "Microsoft Copilot",
+    hosts: ["copilot.microsoft.com", "sydney.bing.com"],
+    conversationPath: /\/turing\/conversation|\/chat|GenerateContent/i,
+  },
   { kind: "shadow", displayName: "Mistral (web)", hosts: ["chat.mistral.ai", "mistral.ai", "api.mistral.ai"], conversationPath: /\/api\/chat$/ },
 ];
 

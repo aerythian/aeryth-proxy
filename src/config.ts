@@ -51,6 +51,13 @@ const ConfigSchema = z.object({
   /** Timeout des appels d'ingestion vers le backend (ms). Fire-and-forget, ne bloque jamais le forward. */
   ingestTimeoutMs: z.coerce.number().int().positive().default(2000),
 
+  /**
+   * Plafond (octets) de body copié EN MÉMOIRE pour analyse (prompt requête + réponse parsée).
+   * Au-delà, on arrête de bufferiser la copie (le trafic continue de passer intact vers le
+   * client). Protège contre un OOM sur gros upload base64/doc. Défaut: 8 Mo.
+   */
+  maxBufferBytes: z.coerce.number().int().positive().default(8 * 1024 * 1024),
+
   logLevel: z.string().default("info"),
 });
 
@@ -70,6 +77,7 @@ export function loadConfig(): Config {
     caKeyPath: process.env.CA_KEY_PATH,
     caCertPath: process.env.CA_CERT_PATH,
     ingestTimeoutMs: process.env.INGEST_TIMEOUT_MS,
+    maxBufferBytes: process.env.MAX_BUFFER_BYTES,
     logLevel: process.env.LOG_LEVEL,
   });
 }

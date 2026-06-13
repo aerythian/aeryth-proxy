@@ -9,9 +9,39 @@ import { logger } from "./logger.js";
 import { type Ca, certForHost } from "./tls/ca.js";
 import { matchHost, type Match } from "./providers/catalog.js";
 import { parseUsageFromJson, SseUsageAccumulator, type UsageMetadata } from "./providers/usageParser.js";
-import { extractWebPrompt } from "./providers/webPromptExtractor.js";
+import { extractWebPrompt, extractGeminiPrompt } from "./providers/webPromptExtractor.js";
 import { IngestClient, type UsageEvent } from "./ingest.js";
 import { ModeController } from "./modeController.js";
+
+/**
+ * Accumulateur borné: copie des chunks pour analyse, mais arrête de bufferiser
+ * au-delà de `max` octets (anti-OOM). `truncated` indique qu'on a dépassé le plafond
+ * → la copie est incomplète et ne doit pas être utilisée (prompt/usage non fiables).
+ * Le trafic réel n'est JAMAIS affecté: seule la copie en mémoire est plafonnée.
+ */
+class BoundedBuffer {
+  private readonly chunks: Buffer[] = [];
+  private size = 0;
+  truncated = false;
+  constructor(private readonly max: number) {}
+  push(c: Buffer): void {
+    if (this.truncated) return;
+    if (this.size + c.length > this.max) {
+      this.truncated = true;
+      this.chunks.length = 0; // libère la mémoire déjà accumulée
+      this.size = 0;
+      return;
+    }
+    this.chunks.push(c);
+    this.size += c.length;
+  }
+  concat(): Buffer {
+    return Buffer.concat(this.chunks);
+  }
+  get length(): number {
+    return this.chunks.length;
+  }
+}
 
 /** Extrait la clé API d'une requête (Authorization: Bearer, ou x-api-key). null sinon. */
 function extractApiKey(headers: http.IncomingHttpHeaders): string | null {
@@ -120,6 +150,34 @@ export class MitmProxy {
     logger.info({ host }, "shadow AI tool detected");
   }
 
+  /**
+   * Tunnelise une requête Upgrade (WebSocket) interceptée vers l'upstream en TLS.
+   * On reconstruit la requête HTTP brute (ligne + headers) et on pipe les deux sens.
+   * Aucune inspection du flux WS (pas de capture de contenu sur les WebSockets).
+   */
+  private tunnelUpgrade(
+    ureq: http.IncomingMessage,
+    clientSock: net.Socket,
+    head: Buffer,
+    host: string,
+    port: number,
+  ): void {
+    const upstream = tls.connect({ host, port, servername: host }, () => {
+      const lines = [`${ureq.method} ${ureq.url} HTTP/1.1`];
+      const h = ureq.rawHeaders;
+      for (let i = 0; i < h.length; i += 2) lines.push(`${h[i]}: ${h[i + 1]}`);
+      upstream.write(lines.join("\r\n") + "\r\n\r\n");
+      if (head.length) upstream.write(head);
+      upstream.pipe(clientSock);
+      clientSock.pipe(upstream);
+    });
+    upstream.on("error", (err) => {
+      logger.debug({ err: err.message, host }, "ws upstream error");
+      clientSock.destroy();
+    });
+    clientSock.on("error", () => upstream.destroy());
+  }
+
   /** Tunnel TCP transparent (aucune inspection). */
   private tunnel(clientSocket: net.Socket, head: Buffer, host: string, port: number): void {
     const upstream = net.connect(port, host, () => {
@@ -160,6 +218,9 @@ export class MitmProxy {
       {
         key,
         cert,
+        // Force HTTP/1.1: le parser d'usage/SSE suppose h1. En annonçant uniquement
+        // http/1.1 via ALPN, un client qui négocierait h2 (navigateurs) retombe en h1.
+        ALPNProtocols: ["http/1.1"],
         SNICallback: (_servername, cb) => {
           const ctx = tls.createSecureContext({ key, cert });
           cb(null, ctx);
@@ -167,6 +228,10 @@ export class MitmProxy {
       },
       (creq, cres) => this.handleInterceptedRequest(creq, cres, host, port, match),
     );
+    // WebSocket / Upgrade (ex: ChatGPT realtime). On ne parse pas le flux WS:
+    // on rétablit une connexion TLS upstream et on tunnelise les bytes bruts.
+    // Sans ce handler, l'Upgrade resterait sans réponse et casserait le client.
+    server.on("upgrade", (ureq, usock, uhead) => this.tunnelUpgrade(ureq, usock as net.Socket, uhead, host, port));
     server.on("clientError", (err, sock) => {
       logger.debug({ err: err.message, host }, "tls clientError");
       sock.destroy();
@@ -214,9 +279,9 @@ export class MitmProxy {
     //  - API en mode full → pour /classify
     //  - Shadow sur endpoint conversation en mode full → pour extraire le prompt web
     const wantBody = captureContent && (isApi || isConversation);
-    const reqChunks: Buffer[] = [];
+    const reqBuf = new BoundedBuffer(this.cfg.maxBufferBytes);
     if (wantBody) {
-      creq.on("data", (c: Buffer) => reqChunks.push(c));
+      creq.on("data", (c: Buffer) => reqBuf.push(c));
     }
 
     const upstreamReq = https.request(
@@ -241,9 +306,12 @@ export class MitmProxy {
             cres.end();
             const label = match.kind === "shadow" ? match.provider.displayName : null;
             this.recordShadowOnce(host, label);
-            if (isConversation && wantBody && reqChunks.length > 0) {
-              const raw = Buffer.concat(reqChunks).toString("utf8");
-              const prompt = extractWebPrompt(host, raw);
+            if (isConversation && wantBody && reqBuf.length > 0 && !reqBuf.truncated) {
+              // Le body REQUÊTE peut être compressé (content-encoding) → décompresser.
+              const raw = this.decode(reqBuf.concat(), creq.headers["content-encoding"]).toString("utf8");
+              // Gemini = payload batchexecute (URL-encodé, pas JSON) → extracteur dédié.
+              const isGemini = host.includes("google.com");
+              const prompt = isGemini ? extractGeminiPrompt(raw) : extractWebPrompt(host, raw);
               if (prompt) {
                 void userIdP.then((userId) => {
                   this.ingest.sendContent({ eventRef, userId, provider: label, model: host, requestBody: prompt });
@@ -264,7 +332,7 @@ export class MitmProxy {
         const isSse = contentType.includes("text/event-stream");
         const done = (usage: UsageMetadata): void => {
           void userIdP.then((userId) =>
-            this.finish(usage, { eventRef, provider: provider!, userId, appSource, host, start, status, captureContent, reqChunks, creq }),
+            this.finish(usage, { eventRef, provider: provider!, userId, appSource, host, start, status, captureContent, reqBuf, creq }),
           );
         };
         if (isSse) this.teeSse(upstreamRes, cres, provider!, done);
@@ -328,17 +396,21 @@ export class MitmProxy {
     provider: import("./providers/catalog.js").ProviderId,
     done: (usage: UsageMetadata) => void,
   ): void {
-    const chunks: Buffer[] = [];
+    const buf = new BoundedBuffer(this.cfg.maxBufferBytes);
     const encoding = upstreamRes.headers["content-encoding"] as string | undefined;
     upstreamRes.on("data", (c: Buffer) => {
       cres.write(c); // client d'abord, latence minimale (bytes bruts, encodage intact)
-      chunks.push(c);
+      buf.push(c);
     });
     upstreamRes.on("end", () => {
       cres.end();
       let usage: UsageMetadata = { model: null, tokensIn: null, tokensOut: null };
+      if (buf.truncated) {
+        done(usage); // réponse trop grosse: pas d'usage parsé, event quand même émis
+        return;
+      }
       try {
-        const body = this.decode(Buffer.concat(chunks), encoding).toString("utf8");
+        const body = this.decode(buf.concat(), encoding).toString("utf8");
         usage = parseUsageFromJson(provider, JSON.parse(body));
       } catch {
         /* corps non-JSON ou erreur → usage vide, on logge quand même l'event */
@@ -363,15 +435,15 @@ export class MitmProxy {
     const encoding = (upstreamRes.headers["content-encoding"] as string | undefined) ?? "";
     const compressed = ["gzip", "br", "deflate"].includes(encoding.toLowerCase().trim());
     const acc = new SseUsageAccumulator(provider);
-    const chunks: Buffer[] = [];
+    const buf = new BoundedBuffer(this.cfg.maxBufferBytes);
     upstreamRes.on("data", (c: Buffer) => {
       cres.write(c); // forward sans délai — le flux client n'est jamais retardé
-      if (compressed) chunks.push(c);
+      if (compressed) buf.push(c);
       else acc.push(c.toString("utf8"));
     });
     upstreamRes.on("end", () => {
       cres.end();
-      if (compressed) acc.push(this.decode(Buffer.concat(chunks), encoding).toString("utf8"));
+      if (compressed && !buf.truncated) acc.push(this.decode(buf.concat(), encoding).toString("utf8"));
       done(acc.result());
     });
     upstreamRes.on("error", () => cres.destroy());
@@ -389,7 +461,7 @@ export class MitmProxy {
       start: number;
       status: number;
       captureContent: boolean;
-      reqChunks: Buffer[];
+      reqBuf: BoundedBuffer;
       creq: http.IncomingMessage;
     },
   ): void {
@@ -412,16 +484,19 @@ export class MitmProxy {
       logger.warn({ provider: ctx.provider, host: ctx.host }, "usage non parsé sur 200 (format changé?)");
     }
 
-    // Mode full: on envoie le prompt complet au backend (→ Pinecone embedding + Postgres chiffré).
-    // En mode rgpd, reqChunks est vide (jamais bufferisé) → rien ne part.
-    if (ctx.captureContent && ctx.reqChunks.length > 0) {
+    // Mode full: on envoie le prompt complet au backend (→ embedding + Postgres chiffré).
+    // En mode rgpd, reqBuf est vide (jamais bufferisé) → rien ne part.
+    // Si tronqué (body > maxBufferBytes), on n'envoie pas un prompt partiel/corrompu.
+    if (ctx.captureContent && ctx.reqBuf.length > 0 && !ctx.reqBuf.truncated) {
       this.ingest.sendContent({
         eventRef: ctx.eventRef,
         userId: ctx.userId,
         provider: ctx.provider,
         model: usage.model,
-        requestBody: Buffer.concat(ctx.reqChunks).toString("utf8"),
+        requestBody: this.decode(ctx.reqBuf.concat(), ctx.creq.headers["content-encoding"]).toString("utf8"),
       });
+    } else if (ctx.captureContent && ctx.reqBuf.truncated) {
+      logger.warn({ host: ctx.host }, "body requête > maxBufferBytes, contenu non capté");
     }
   }
 }

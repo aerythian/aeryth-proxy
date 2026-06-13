@@ -1,64 +1,69 @@
 /**
- * Catalogue des destinations IA connues.
- * - `api`: endpoints API LLM (on parse l'usage: tokens, modèle).
- * - `shadow`: outils IA grand public / SaaS (claude.ai, chatgpt.com...) → Shadow AI detection.
+ * Catalogue des destinations IA. DYNAMIQUE: alimenté par le backend (GET /catalog) via
+ * CatalogController, avec fallback sur DEFAULT_CATALOG (ci-dessous) si le backend est KO.
  *
- * Tout flux vers un host non listé mais "IA-like" peut être marqué `unknown` en amont.
+ * - kind `api`    : endpoint API LLM → MITM, parsing usage. `approved` = sanctionné.
+ * - kind `shadow` : outil IA grand public (claude.ai…) → détecté par host, tunnelé.
  */
 
-export type ProviderKind = "api" | "shadow";
-export type ProviderId = "anthropic" | "openai" | "google" | "azure" | "openrouter";
-
-export interface ApiProvider {
-  kind: "api";
-  id: ProviderId;
-  /** Hostnames exacts ou suffixes matchés sur le SNI/Host. */
-  hosts: string[];
-}
-
-export interface ShadowProvider {
-  kind: "shadow";
-  /** Nom affiché dans l'inventaire Shadow AI. */
+export interface CatalogProvider {
+  providerId: string;
   displayName: string;
+  kind: "api" | "shadow";
   hosts: string[];
+  approved: boolean;
 }
 
-export const API_PROVIDERS: ApiProvider[] = [
-  { kind: "api", id: "anthropic", hosts: ["api.anthropic.com"] },
-  { kind: "api", id: "openai", hosts: ["api.openai.com"] },
-  { kind: "api", id: "google", hosts: ["generativelanguage.googleapis.com"] },
-  { kind: "api", id: "azure", hosts: ["openai.azure.com"] }, // suffixe: *.openai.azure.com
-  // OpenRouter: passerelle multi-modèles, format OpenAI. Pratique pour tester avec des
-  // modèles gratuits (:free) sans payer un provider direct.
-  { kind: "api", id: "openrouter", hosts: ["openrouter.ai"] },
-];
+export interface CatalogModel {
+  name: string;
+  providerId: string | null;
+  approved: boolean;
+}
 
-export const SHADOW_PROVIDERS: ShadowProvider[] = [
-  { kind: "shadow", displayName: "Claude (web)", hosts: ["claude.ai"] },
-  { kind: "shadow", displayName: "ChatGPT (web)", hosts: ["chatgpt.com", "chat.openai.com"] },
-  { kind: "shadow", displayName: "Gemini (web)", hosts: ["gemini.google.com"] },
-  { kind: "shadow", displayName: "Perplexity", hosts: ["perplexity.ai", "www.perplexity.ai"] },
-  { kind: "shadow", displayName: "Microsoft Copilot", hosts: ["copilot.microsoft.com"] },
-  { kind: "shadow", displayName: "Mistral (web)", hosts: ["chat.mistral.ai"] },
-];
+export interface CatalogData {
+  providers: CatalogProvider[];
+  models: CatalogModel[];
+}
 
 export type Match =
-  | { kind: "api"; provider: ApiProvider }
-  | { kind: "shadow"; provider: ShadowProvider }
+  | { kind: "api"; providerId: string; hosts: string[] }
+  | { kind: "shadow"; providerId: string; displayName: string }
   | { kind: "passthrough" };
+
+/** Fallback hardcodé — identique au seed backend (CatalogService.DEFAULT_PROVIDERS). */
+export const DEFAULT_CATALOG: CatalogData = {
+  providers: [
+    { providerId: "anthropic", displayName: "Anthropic", kind: "api", hosts: ["api.anthropic.com"], approved: true },
+    { providerId: "openai", displayName: "OpenAI", kind: "api", hosts: ["api.openai.com"], approved: true },
+    { providerId: "google", displayName: "Google", kind: "api", hosts: ["generativelanguage.googleapis.com"], approved: true },
+    { providerId: "azure", displayName: "Azure OpenAI", kind: "api", hosts: ["openai.azure.com"], approved: true },
+    { providerId: "openrouter", displayName: "OpenRouter", kind: "api", hosts: ["openrouter.ai"], approved: true },
+    { providerId: "claude-web", displayName: "Claude (web)", kind: "shadow", hosts: ["claude.ai"], approved: false },
+    { providerId: "chatgpt-web", displayName: "ChatGPT (web)", kind: "shadow", hosts: ["chatgpt.com", "chat.openai.com"], approved: false },
+    { providerId: "gemini-web", displayName: "Gemini (web)", kind: "shadow", hosts: ["gemini.google.com"], approved: false },
+    { providerId: "perplexity", displayName: "Perplexity", kind: "shadow", hosts: ["perplexity.ai", "www.perplexity.ai"], approved: false },
+    { providerId: "copilot", displayName: "Microsoft Copilot", kind: "shadow", hosts: ["copilot.microsoft.com"], approved: false },
+    { providerId: "mistral-web", displayName: "Mistral (web)", kind: "shadow", hosts: ["chat.mistral.ai"], approved: false },
+  ],
+  models: [],
+};
 
 function hostMatches(host: string, patterns: string[]): boolean {
   const h = host.toLowerCase();
   return patterns.some((p) => h === p || h.endsWith("." + p) || h.endsWith(p));
 }
 
-/** Classe un hostname egress. */
-export function matchHost(host: string): Match {
-  for (const p of API_PROVIDERS) {
-    if (hostMatches(host, p.hosts)) return { kind: "api", provider: p };
+/** Classe un hostname egress contre un catalogue donné (api d'abord, puis shadow). */
+export function matchInCatalog(catalog: CatalogData, host: string): Match {
+  for (const p of catalog.providers) {
+    if (p.kind === "api" && hostMatches(host, p.hosts)) {
+      return { kind: "api", providerId: p.providerId, hosts: p.hosts };
+    }
   }
-  for (const p of SHADOW_PROVIDERS) {
-    if (hostMatches(host, p.hosts)) return { kind: "shadow", provider: p };
+  for (const p of catalog.providers) {
+    if (p.kind === "shadow" && hostMatches(host, p.hosts)) {
+      return { kind: "shadow", providerId: p.providerId, displayName: p.displayName };
+    }
   }
   return { kind: "passthrough" };
 }

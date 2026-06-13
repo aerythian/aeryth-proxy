@@ -6,10 +6,11 @@ import { randomUUID } from "node:crypto";
 import type { Config } from "./config.js";
 import { logger } from "./logger.js";
 import { type Ca, certForHost } from "./tls/ca.js";
-import { matchHost, type Match } from "./providers/catalog.js";
+import { type Match } from "./providers/catalog.js";
 import { parseUsageFromJson, SseUsageAccumulator, type UsageMetadata } from "./providers/usageParser.js";
 import { IngestClient, type UsageEvent } from "./ingest.js";
 import { ModeController } from "./modeController.js";
+import { CatalogController } from "./catalogController.js";
 
 /**
  * Forward proxy MITM.
@@ -31,6 +32,7 @@ export class MitmProxy {
     private readonly cfg: Config,
     private readonly ca: Ca,
     private readonly modeCtrl: ModeController,
+    private readonly catalog: CatalogController,
   ) {
     this.ingest = new IngestClient(cfg);
     this.server = http.createServer((req, res) => this.handlePlainHttp(req, res));
@@ -70,7 +72,7 @@ export class MitmProxy {
       return;
     }
 
-    const match = matchHost(host);
+    const match = this.catalog.match(host);
 
     // Passthrough: on ne touche pas au trafic non-IA → tunnel TCP transparent.
     if (match.kind === "passthrough") {
@@ -130,7 +132,7 @@ export class MitmProxy {
     clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) clientSocket.unshift(head);
 
-    const httpsServer = this.getOrCreateTlsServer(host, port, match.provider.id);
+    const httpsServer = this.getOrCreateTlsServer(host, port, match.providerId);
     clientSocket.on("error", (err) => logger.debug({ err: err.message, host }, "client socket error"));
     httpsServer.emit("connection", clientSocket);
   }
@@ -138,7 +140,7 @@ export class MitmProxy {
   private readonly tlsServers = new Map<string, https.Server>();
 
   /** Un https.Server par host (réutilisé), avec son cert signé par la CA. */
-  private getOrCreateTlsServer(host: string, port: number, provider: import("./providers/catalog.js").ProviderId): https.Server {
+  private getOrCreateTlsServer(host: string, port: number, provider: string): https.Server {
     const existing = this.tlsServers.get(host);
     if (existing) return existing;
 
@@ -172,7 +174,7 @@ export class MitmProxy {
     cres: http.ServerResponse,
     host: string,
     port: number,
-    provider: import("./providers/catalog.js").ProviderId,
+    provider: string,
   ): void {
     const start = Date.now();
     const eventRef = randomUUID();
@@ -229,7 +231,7 @@ export class MitmProxy {
   private teeJson(
     upstreamRes: http.IncomingMessage,
     cres: http.ServerResponse,
-    provider: import("./providers/catalog.js").ProviderId,
+    provider: string,
     done: (usage: UsageMetadata) => void,
   ): void {
     const chunks: Buffer[] = [];
@@ -254,7 +256,7 @@ export class MitmProxy {
   private teeSse(
     upstreamRes: http.IncomingMessage,
     cres: http.ServerResponse,
-    provider: import("./providers/catalog.js").ProviderId,
+    provider: string,
     done: (usage: UsageMetadata) => void,
   ): void {
     const acc = new SseUsageAccumulator(provider);
@@ -274,7 +276,7 @@ export class MitmProxy {
     usage: UsageMetadata,
     ctx: {
       eventRef: string;
-      provider: import("./providers/catalog.js").ProviderId;
+      provider: string;
       userId: string | null;
       appSource: string | null;
       host: string;
@@ -289,7 +291,7 @@ export class MitmProxy {
       userId: ctx.userId,
       appSource: ctx.appSource,
       provider: ctx.provider,
-      toolStatus: "approved",
+      toolStatus: this.catalog.classify(ctx.provider, usage.model),
       model: usage.model,
       tokensIn: usage.tokensIn,
       tokensOut: usage.tokensOut,

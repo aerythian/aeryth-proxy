@@ -1,5 +1,3 @@
-import type { ProviderId } from "./catalog.js";
-
 /** Métadonnées d'usage extraites d'une réponse LLM (jamais le contenu). */
 export interface UsageMetadata {
   model: string | null;
@@ -20,7 +18,7 @@ function str(v: unknown): string | null {
  * Parse l'usage depuis une réponse JSON NON streamée.
  * Les schémas diffèrent par provider — d'où le switch.
  */
-export function parseUsageFromJson(provider: ProviderId, body: unknown): UsageMetadata {
+export function parseUsageFromJson(provider: string, body: unknown): UsageMetadata {
   if (body === null || typeof body !== "object") return EMPTY;
   const b = body as Record<string, unknown>;
 
@@ -43,6 +41,8 @@ export function parseUsageFromJson(provider: ProviderId, body: unknown): UsageMe
         tokensOut: num(u.candidatesTokenCount),
       };
     }
+    default:
+      return EMPTY; // provider inconnu (ajouté dynamiquement, format non géré) → pas de parsing
   }
 }
 
@@ -60,7 +60,7 @@ export class SseUsageAccumulator {
   private tokensOut: number | null = null;
   private buffer = "";
 
-  constructor(private readonly provider: ProviderId) {}
+  constructor(private readonly provider: string) {}
 
   /** Alimente avec un morceau brut du flux SSE. Ne stocke pas le contenu, extrait l'usage. */
   push(chunk: string): void {

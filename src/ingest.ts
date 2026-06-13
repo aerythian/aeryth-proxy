@@ -1,13 +1,12 @@
 import type { Config } from "./config.js";
-import type { ProviderId } from "./providers/catalog.js";
 import { logger } from "./logger.js";
 
 /** Event metadata envoyé au backend (toujours, dans les deux modes). */
 export interface UsageEvent {
   userId: string | null;
   appSource: string | null;
-  provider: ProviderId | null;
-  toolStatus: "approved" | "shadow" | "unknown";
+  provider: string | null;
+  toolStatus: "approved" | "unapproved" | "shadow" | "unknown";
   model: string | null;
   tokensIn: number | null;
   tokensOut: number | null;
@@ -24,7 +23,7 @@ export interface UsageEvent {
 export interface ContentPayload {
   eventRef: string; // corrélation avec l'event metadata
   userId: string | null;
-  provider: ProviderId | null;
+  provider: string | null;
   model: string | null;
   requestBody: string; // prompt complet
 }

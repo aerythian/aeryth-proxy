@@ -35,6 +35,12 @@ const ConfigSchema = z.object({
   /** Intervalle de poll du mode effectif (ms). */
   modePollIntervalMs: z.coerce.number().int().positive().default(5000),
 
+  /** Endpoint du catalogue dynamique providers/modèles. Si null, fallback hardcodé figé. */
+  backendCatalogUrl: z.string().url().optional(),
+
+  /** Intervalle de poll du catalogue (ms). */
+  catalogPollIntervalMs: z.coerce.number().int().positive().default(10000),
+
   /** Token d'auth pour les appels proxy -> backend. */
   ingestToken: z.string().default("dev-ingest-token"),
 
@@ -58,6 +64,8 @@ export function loadConfig(): Config {
     backendClassifyUrl: process.env.BACKEND_CLASSIFY_URL,
     backendModeUrl: process.env.BACKEND_MODE_URL,
     modePollIntervalMs: process.env.MODE_POLL_INTERVAL_MS,
+    backendCatalogUrl: process.env.BACKEND_CATALOG_URL,
+    catalogPollIntervalMs: process.env.CATALOG_POLL_INTERVAL_MS,
     ingestToken: process.env.INGEST_TOKEN,
     caKeyPath: process.env.CA_KEY_PATH,
     caCertPath: process.env.CA_CERT_PATH,

@@ -133,13 +133,16 @@ export class MitmProxy {
     this.mitm(clientSocket, head, host, port, match);
   }
 
-  private recordShadow(host: string, label: string | null = null): void {
+  private recordShadow(host: string, label: string | null = null, userId: string | null = null): void {
     const event: UsageEvent = {
-      userId: null,
-      appSource: null,
+      userId,
+      appSource: "web",
       provider: label,
       toolStatus: "shadow",
-      model: null,
+      // Web = pas de modèle exposé. On affiche le label outil (ex: "ChatGPT (web)")
+      // comme "modèle" pour que l'usage soit comptabilisé côté dashboard plutôt que
+      // "NO MODEL DATA". Fallback sur le host si pas de label.
+      model: label ?? host,
       tokensIn: null,
       tokensOut: null,
       latencyMs: 0,
@@ -147,7 +150,7 @@ export class MitmProxy {
       ts: new Date().toISOString(),
     };
     this.ingest.sendEvent(event);
-    logger.info({ host }, "shadow AI tool detected");
+    logger.info({ host, userId, label }, "shadow AI tool detected");
   }
 
   /**
@@ -305,7 +308,14 @@ export class MitmProxy {
           upstreamRes.on("end", () => {
             cres.end();
             const label = match.kind === "shadow" ? match.provider.displayName : null;
-            this.recordShadowOnce(host, label);
+            // Une requête de conversation (prompt réel, ex: POST /backend-api/conversation)
+            // = 1 prompt → on compte CHAQUE prompt (pas de throttle). Les autres requêtes
+            // (assets, polling) ne déclenchent que le ping "outil vu", throttlé 10s/host.
+            if (isConversation) {
+              void userIdP.then((userId) => this.recordShadow(host, label, userId));
+            } else {
+              void userIdP.then((userId) => this.recordShadowOnce(host, label, userId));
+            }
             if (isConversation && wantBody && reqBuf.length > 0 && !reqBuf.truncated) {
               // Le body REQUÊTE peut être compressé (content-encoding) → décompresser.
               const raw = this.decode(reqBuf.concat(), creq.headers["content-encoding"]).toString("utf8");
@@ -323,6 +333,19 @@ export class MitmProxy {
               }
             }
           });
+          upstreamRes.on("error", () => cres.destroy());
+          return;
+        }
+
+        // API: on ne compte QUE les endpoints de génération (completionPath).
+        // Les autres endpoints du même host (count_tokens, /v1/mcp, télémétrie…)
+        // ne sont pas des prompts → on forward sans émettre d'event (sinon: flood
+        // d'events vides sans model/tokens, ex. le 1er event capté en onboarding).
+        const completionPath = match.kind === "api" ? match.provider.completionPath : undefined;
+        const isCompletion = !completionPath || completionPath.test(reqPath);
+        if (!isCompletion) {
+          upstreamRes.on("data", (c: Buffer) => cres.write(c));
+          upstreamRes.on("end", () => cres.end());
           upstreamRes.on("error", () => cres.destroy());
           return;
         }
@@ -365,12 +388,12 @@ export class MitmProxy {
 
   /** Émet l'event shadow une seule fois par host et par fenêtre (évite le spam d'assets). */
   private readonly shadowSeen = new Map<string, number>();
-  private recordShadowOnce(host: string, label: string | null = null): void {
+  private recordShadowOnce(host: string, label: string | null = null, userId: string | null = null): void {
     const now = Date.now();
     const last = this.shadowSeen.get(host) ?? 0;
     if (now - last < 10_000) return; // throttle 10s
     this.shadowSeen.set(host, now);
-    this.recordShadow(host, label);
+    this.recordShadow(host, label, userId);
   }
 
   /**

@@ -37,17 +37,21 @@ export interface ContentPayload {
 export class IngestClient {
   constructor(private readonly cfg: Config) {}
 
-  // Cache IP → userId (évite un appel backend par requête). TTL 60s.
+  // Cache IP → userId (évite un appel backend par requête). TTL court (5s) : un
+  // re-bind (proxy-env.sh avec une autre clé / nouvel utilisateur en onboarding)
+  // doit prendre effet quasi immédiatement, sinon le trafic reste attribué à
+  // l'ancien membre pendant toute la fenêtre de cache → misattribution.
+  private static readonly DEVICE_TTL_MS = 5_000;
   private readonly deviceCache = new Map<string, { userId: string; at: number }>();
 
   /**
    * Résout une IP source → identifiant de poste via le backend (table devices).
-   * Cache 60s. Fallback: l'IP elle-même si le backend ne répond pas.
+   * Cache court (DEVICE_TTL_MS). Fallback: l'IP elle-même si le backend ne répond pas.
    */
   async resolveUserId(ip: string | null): Promise<string | null> {
     if (!ip) return null;
     const cached = this.deviceCache.get(ip);
-    if (cached && Date.now() - cached.at < 60_000) return cached.userId;
+    if (cached && Date.now() - cached.at < IngestClient.DEVICE_TTL_MS) return cached.userId;
     try {
       const url = `${this.cfg.backendDevicesUrl}?ip=${encodeURIComponent(ip)}`;
       const res = await fetch(url, {

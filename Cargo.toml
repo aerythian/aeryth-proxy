@@ -1,0 +1,52 @@
+[package]
+name = "aery-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Aery — relais open source qui mesure la consommation des IA (metadata only)."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aerythian/aery-proxy"
+readme = "README.md"
+keywords = ["ai", "llm", "proxy", "observability", "tokens"]
+categories = ["command-line-utilities", "web-programming"]
+
+# Le binaire s'appelle `aery` (pas `aery-proxy`, le nom du paquet) : c'est la commande que tape
+# l'utilisateur partout dans la doc. `cargo install` posera donc un exécutable `aery`.
+[[bin]]
+name = "aery"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+# TLS natif (schannel sur Windows) → build sans friction en dev.
+# On repassera à rustls pour le binaire de distribution (CI Linux), pour le côté statique.
+reqwest = { version = "0.12", features = ["stream", "json", "gzip", "brotli", "deflate"] }
+futures = "0.3"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+thiserror = "1"
+clap = { version = "4", features = ["derive"] }
+dialoguer = "0.11"
+dirs = "5"
+toml_edit = "0.22"
+base64 = "0.22"
+
+# Job Object : que l'enfant supervisé meure avec le superviseur (anti-orphelin). Windows only,
+# wrapper sûr (pas d'unsafe dans notre crate).
+[target.'cfg(windows)'.dependencies]
+win32job = "2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+flate2 = "1"
+
+# Binaire de distribution : optimisé, lié en LTO, symboles retirés.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

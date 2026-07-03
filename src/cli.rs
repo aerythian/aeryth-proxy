@@ -1,6 +1,6 @@
-//! Interface en ligne de commande (clap). `run` (défaut) lance le relais, `supervise` le lance
-//! sous surveillance (relance auto), `install` / `uninstall` / `status` gèrent le branchement des
-//! outils IA, et `service` le démarrage automatique à l'ouverture de session.
+//! Command-line interface (clap). `run` (default) starts the relay, `supervise` runs it
+//! under supervision (auto-restart), `install` / `uninstall` / `status` manage connecting
+//! AI tools to the relay, and `service` manages auto-start at login.
 
 use clap::{Parser, Subcommand};
 
@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "aery",
     version,
-    about = "Relais Aery — mesure la consommation de tes outils IA"
+    about = "Aery relay — measures the usage of your AI tools"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -17,43 +17,43 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Lance le relais (comportement par défaut).
+    /// Starts the relay (default behavior).
     Run,
-    /// Lance le relais sous supervision : le relance automatiquement s'il s'arrête ou se fige
-    /// (c'est le mécanisme du démarrage auto). Tourne en avant-plan ; Ctrl+C arrête tout.
+    /// Starts the relay under supervision: automatically restarts it if it stops or hangs
+    /// (this is the mechanism behind auto-start). Runs in the foreground; Ctrl+C stops everything.
     Supervise,
-    /// Installe tout en une commande depuis la clé du tableau de bord : écrit la config, branche
-    /// les outils détectés, active le démarrage auto et lance le relais.
+    /// Installs everything in one command using the dashboard key: writes the config, connects
+    /// detected tools, enables auto-start, and starts the relay.
     Setup {
-        /// La clé du tableau de bord (commence par `aery_`). Mieux : la passer sur l'entrée
-        /// standard (`… | aery setup`) ou via `AERY_TOKEN` — un argument reste dans l'historique
-        /// du shell et est visible des autres processus.
+        /// The dashboard key (starts with `aery_`). Prefer passing it via
+        /// standard input (`… | aery setup`) or the `AERY_TOKEN` env var — a plain argument stays
+        /// in shell history and is visible to other processes.
         key: Option<String>,
     },
-    /// Branche tes outils IA sur le relais (sélection interactive si aucun `--tool`).
+    /// Connects your AI tools to the relay (interactive selection if no `--tool` is given).
     Install {
-        /// Outils à brancher, par id (ex. `--tool claude-code --tool codex`).
+        /// Tools to connect, by id (e.g. `--tool claude-code --tool codex`).
         #[arg(long = "tool")]
         tools: Vec<String>,
-        /// URL du relais.
+        /// Relay URL.
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
-        /// Montrer les changements sans rien écrire.
+        /// Show the changes without writing anything.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Débranche tes outils du relais (tous les branchés si aucun `--tool`).
+    /// Disconnects your tools from the relay (all connected tools if no `--tool` is given).
     Uninstall {
-        /// Outils à débrancher, par id.
+        /// Tools to disconnect, by id.
         #[arg(long = "tool")]
         tools: Vec<String>,
-        /// Montrer les changements sans rien écrire.
+        /// Show the changes without writing anything.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Affiche les outils IA détectés et leur état de branchement.
+    /// Shows detected AI tools and their connection status.
     Status,
-    /// Gère le démarrage automatique du relais (à l'ouverture de session).
+    /// Manages the relay's auto-start behavior (at login).
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -62,18 +62,18 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum ServiceAction {
-    /// Active le démarrage automatique.
+    /// Enables auto-start.
     Install {
-        /// Montrer la commande sans l'exécuter.
+        /// Show the command without running it.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Désactive le démarrage automatique.
+    /// Disables auto-start.
     Uninstall {
-        /// Montrer la commande sans l'exécuter.
+        /// Show the command without running it.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Affiche l'état du démarrage automatique.
+    /// Shows the auto-start status.
     Status,
 }

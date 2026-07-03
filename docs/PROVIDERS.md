@@ -1,165 +1,165 @@
-# Le multi-IA — fournisseurs supportés et comment en ajouter un
+# Multi-provider AI — supported providers and how to add one
 
-> Le relais ne parle pas qu'à une seule IA. Il reconnaît la requête, la transmet au bon fournisseur, et lit la consommation dans la réponse — **les tokens et le modèle, jamais le contenu**. Ce document explique : quels fournisseurs sont supportés, comment chacun est routé et lu, les deux contrats internes qui portent tout ça, et le pas-à-pas pour en brancher un nouveau.
+> The relay doesn't just talk to a single AI. It recognizes the request, forwards it to the right provider, and reads usage from the response — **tokens and model, never content**. This document covers: which providers are supported, how each is routed and parsed, the two internal contracts that make it all work, and a step-by-step guide for wiring up a new one.
 >
-> Conception d'ensemble : [ARCHITECTURE.md](ARCHITECTURE.md). Le code vit sous `src/providers/*` (routage) et `src/usage/*` (lecture des tokens) — ce sont ces chemins qui sont cités tout au long de ce document.
+> Overall design: [ARCHITECTURE.md](ARCHITECTURE.md). The code lives under `src/providers/*` (routing) and `src/usage/*` (token parsing) — these are the paths referenced throughout this document.
 
 ---
 
-## 1. Les fournisseurs supportés
+## 1. Supported providers
 
-Trois fournisseurs sont codés et testés aujourd'hui :
+Three providers are implemented and tested today:
 
-| Fournisseur | `id` | API couvertes | Base amont | Base configurable ? |
+| Provider | `id` | APIs covered | Upstream base | Configurable base? |
 |---|---|---|---|---|
-| Anthropic (Claude) | `anthropic` | Messages | `https://api.anthropic.com` | **Oui** (`AERY_UPSTREAM`) |
-| OpenAI | `openai` | Chat Completions **et** Responses | `https://api.openai.com` | Non (codée en dur) |
-| Google Gemini | `gemini` | Generative Language (`generateContent`) | `https://generativelanguage.googleapis.com` | Non (codée en dur) |
+| Anthropic (Claude) | `anthropic` | Messages | `https://api.anthropic.com` | **Yes** (`AERY_UPSTREAM`) |
+| OpenAI | `openai` | Chat Completions **and** Responses | `https://api.openai.com` | No (hardcoded) |
+| Google Gemini | `gemini` | Generative Language (`generateContent`) | `https://generativelanguage.googleapis.com` | No (hardcoded) |
 
-Chaque fournisseur est un fichier dans `src/providers/` (le **routage** : quelle requête lui appartient, vers quel amont) doublé d'un fichier dans `src/usage/` (le **lecteur** : comment lire les tokens dans sa réponse). Les deux sont reliés par le catalogue (`src/providers/catalog.rs`), qui les liste au démarrage.
+Each provider is a file in `src/providers/` (the **routing**: which request belongs to it, which upstream to send it to) paired with a file in `src/usage/` (the **parser**: how to read tokens out of its response). The two are wired together by the catalog (`src/providers/catalog.rs`), which lists them at startup.
 
-Une règle vaut pour les trois : **une requête que personne ne reconnaît est rejetée**, jamais transmise à l'aveugle. C'est une mesure de sécurité — on ne forwarde pas une clé API vers un amont qu'on n'a pas identifié. C'est le catalogue qui tranche (voir §4).
+One rule applies to all three: **a request nobody recognizes is rejected**, never forwarded blindly. This is a safety measure — we don't forward an API key to an upstream we haven't identified. The catalog is what decides (see §4).
 
 ---
 
-## 2. Comment chaque fournisseur est routé et lu
+## 2. How each provider is routed and parsed
 
-Pour chacun : **comment le relais reconnaît la requête** (le routage, par chemin ou par hôte) et **où il lit la consommation** (les champs de tokens, le cache, le streaming).
+For each one: **how the relay recognizes the request** (routing, by path or by host) and **where it reads usage from** (token fields, cache, streaming).
 
-Le routage regarde deux choses : l'hôte (en-tête `Host`) et le chemin de la requête (avec sa query). En pratique, comme les outils sont branchés sur le relais en local, c'est le plus souvent **le chemin** qui décide.
+Routing looks at two things: the host (the `Host` header) and the request path (including its query string). In practice, since tools are pointed at the relay locally, it's usually **the path** that decides.
 
 ### Anthropic (`anthropic`)
 
-**Routage** — `src/providers/anthropic.rs`. La requête est pour Anthropic si :
+**Routing** — `src/providers/anthropic.rs`. A request is for Anthropic if:
 
-- l'hôte contient `anthropic`, **ou**
-- le chemin commence par `/v1/messages`.
+- the host contains `anthropic`, **or**
+- the path starts with `/v1/messages`.
 
-C'est le seul fournisseur dont la base amont est **configurable** : par défaut `https://api.anthropic.com`, mais surchargeable par `AERY_UPSTREAM` (pratique en dev et pour les tests, où l'on pointe vers un faux serveur). Anthropic est aussi l'amont « par défaut » du relais au sens de la config — voir [ARCHITECTURE.md](ARCHITECTURE.md).
+This is the only provider whose upstream base is **configurable**: it defaults to `https://api.anthropic.com`, but can be overridden via `AERY_UPSTREAM` (handy in dev and for tests, where you point it at a fake server). Anthropic is also the relay's "default" upstream in terms of config — see [ARCHITECTURE.md](ARCHITECTURE.md).
 
-**Lecture de la conso** — `src/usage/anthropic.rs`. Le lecteur reconnaît tout seul le format au premier octet utile : un `{` → réponse JSON d'un bloc (non-stream) ; autre chose → flux SSE. Un éventuel BOM UTF-8 en tête est ignoré pour ne pas fausser cette détection.
+**Usage parsing** — `src/usage/anthropic.rs`. The parser detects the format on its own from the first meaningful byte: a `{` → a single JSON object (non-streaming); anything else → an SSE stream. A leading UTF-8 BOM, if present, is stripped so it doesn't throw off this detection.
 
-- **En flux (SSE).** Les tokens d'entrée et le modèle arrivent dans l'évènement `message_start`, sous `message.usage` et `message.model`. Les compteurs sont ensuite affinés au fil des évènements `message_delta` : la sortie (`output_tokens`) y est **cumulée** (donc on garde la dernière vue, on n'additionne pas), et le cache (`cache_creation_input_tokens`, `cache_read_input_tokens`) peut y être mis à jour de la même façon. Le marqueur `data: [DONE]` est ignoré.
-- **En non-stream (JSON).** Tout le corps est un seul objet ; on lit `usage` et `model` à la fin.
+- **Streaming (SSE).** Input tokens and the model arrive in the `message_start` event, under `message.usage` and `message.model`. The counters are then refined across `message_delta` events: output (`output_tokens`) is **cumulative** there (so we keep the latest value seen, we don't add them up), and the cache fields (`cache_creation_input_tokens`, `cache_read_input_tokens`) can be updated the same way. The `data: [DONE]` marker is ignored.
+- **Non-streaming (JSON).** The whole body is a single object; `usage` and `model` are read at the end.
 
-Champs lus, dans les deux cas :
+Fields read, in both cases:
 
-| Notion | Champ Anthropic | Vers la mesure |
+| Concept | Anthropic field | Maps to |
 |---|---|---|
-| Entrée | `input_tokens` | `tokens_in` |
-| Sortie | `output_tokens` | `tokens_out` |
-| Cache créé | `cache_creation_input_tokens` | `cache_creation` |
-| Cache lu | `cache_read_input_tokens` | `cache_read` |
-| Modèle | `model` | `model` |
+| Input | `input_tokens` | `tokens_in` |
+| Output | `output_tokens` | `tokens_out` |
+| Cache write | `cache_creation_input_tokens` | `cache_creation` |
+| Cache read | `cache_read_input_tokens` | `cache_read` |
+| Model | `model` | `model` |
 
-Anthropic est le seul à renseigner `cache_creation` (la création d'un cache de prompt). Claude Code utilise beaucoup le cache, d'où l'importance de remonter ces deux compteurs : ils comptent dans le coût (calculé côté serveur).
+Anthropic is the only provider that reports `cache_creation` (writing to a prompt cache). Claude Code makes heavy use of caching, which is why surfacing both counters matters: they factor into the cost (computed server-side).
 
 ### OpenAI (`openai`)
 
-**Routage** — `src/providers/openai.rs`. La requête est pour OpenAI si :
+**Routing** — `src/providers/openai.rs`. A request is for OpenAI if:
 
-- l'hôte contient `openai`, **ou**
-- le chemin commence par `/v1/chat/completions` (API Chat Completions), **ou**
-- le chemin commence par `/v1/responses` (API Responses).
+- the host contains `openai`, **or**
+- the path starts with `/v1/chat/completions` (Chat Completions API), **or**
+- the path starts with `/v1/responses` (Responses API).
 
-Base amont **codée en dur** : `https://api.openai.com`. L'authentification reste celle du client (en-tête `Authorization: Bearer …`), le relais ne fait que la transmettre.
+Upstream base is **hardcoded**: `https://api.openai.com`. Authentication stays the client's own (the `Authorization: Bearer …` header) — the relay only forwards it.
 
-**Lecture de la conso** — `src/usage/openai.rs`. Un **même lecteur sert les deux API** (Chat Completions et Responses) : selon la route appelée, la réponse parle l'un ou l'autre dialecte, et le lecteur tolère les deux jeux de noms. Comme pour Anthropic, il reconnaît JSON vs SSE au premier octet et ignore le BOM.
+**Usage parsing** — `src/usage/openai.rs`. **One parser serves both APIs** (Chat Completions and Responses): depending on the route called, the response speaks one dialect or the other, and the parser tolerates both sets of field names. As with Anthropic, it detects JSON vs. SSE from the first byte and strips the BOM.
 
-Les deux API portent les mêmes notions sous des noms différents :
+Both APIs express the same concepts under different names:
 
-| Notion | Chat Completions | Responses | Vers la mesure |
+| Concept | Chat Completions | Responses | Maps to |
 |---|---|---|---|
-| Entrée | `prompt_tokens` | `input_tokens` | `tokens_in` |
-| Sortie | `completion_tokens` | `output_tokens` | `tokens_out` |
-| Cache lu | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read` |
-| Modèle | `model` | `model` | `model` |
+| Input | `prompt_tokens` | `input_tokens` | `tokens_in` |
+| Output | `completion_tokens` | `output_tokens` | `tokens_out` |
+| Cache read | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read` |
+| Model | `model` | `model` | `model` |
 
-Le streaming diffère selon l'API — c'est le point à connaître :
+Streaming differs between the two APIs — this is the part worth knowing:
 
-- **Chat Completions en flux.** Les morceaux de contenu portent `usage: null`. Le bloc `usage` n'arrive que sur un **morceau final supplémentaire** (`choices` vide), et **uniquement si le client a demandé** `stream_options.include_usage = true`. Sans cette option, la réponse n'a aucune conso à lire → pas de mesure (c'est normal, pas une panne).
-- **Responses en flux.** La conso est portée par l'objet `response` et n'est renseignée que sur l'évènement **terminal** (`response.completed`, ou ses variantes `response.failed` / `response.incomplete`), sous `response.usage`. Les deltas intermédiaires n'ont pas de bloc `usage` exploitable et sont ignorés — on n'additionne jamais.
-- **En non-stream (JSON).** Un seul objet, on lit `usage` à la fin (Chat ou Responses, indifféremment).
+- **Chat Completions, streaming.** Content chunks carry `usage: null`. The `usage` block only arrives on an **extra final chunk** (with an empty `choices`), and **only if the client requested it** via `stream_options.include_usage = true`. Without that option, the response has no usage to read → no measurement (this is expected, not a failure).
+- **Responses, streaming.** Usage is carried on the `response` object and is only populated on the **terminal** event (`response.completed`, or its `response.failed` / `response.incomplete` variants), under `response.usage`. Intermediate deltas have no usable `usage` block and are ignored — we never sum them.
+- **Non-streaming (JSON).** A single object; `usage` is read at the end (Chat or Responses, either way).
 
-À noter : `cached_tokens` est **déjà compté** dans l'entrée (`prompt_tokens` / `input_tokens`) — on le remonte pour information, on ne l'ajoute pas. Et OpenAI n'a pas la notion de « cache créé » d'Anthropic : `cache_creation` reste donc toujours vide pour ce fournisseur.
+Worth noting: `cached_tokens` is **already counted** within the input (`prompt_tokens` / `input_tokens`) — we surface it for information, not to add it on top. And OpenAI has no equivalent of Anthropic's "cache write" concept: `cache_creation` is therefore always empty for this provider.
 
 ### Google Gemini (`gemini`)
 
-**Routage** — `src/providers/google.rs`. La requête est pour Gemini si :
+**Routing** — `src/providers/google.rs`. A request is for Gemini if:
 
-- le chemin contient `:generateContent` (non-stream), **ou**
-- le chemin contient `:streamGenerateContent` (streaming), **ou**
-- le chemin commence par `/v1beta/`, **ou**
-- l'hôte contient `generativelanguage`.
+- the path contains `:generateContent` (non-streaming), **or**
+- the path contains `:streamGenerateContent` (streaming), **or**
+- the path starts with `/v1beta/`, **or**
+- the host contains `generativelanguage`.
 
-Base amont **codée en dur** : `https://generativelanguage.googleapis.com`. Particularité de Gemini : la clé API passe le plus souvent **en paramètre de requête** (`?key=…`), pas dans un en-tête. Le relais transmet le chemin **et la query tels quels**, donc ça fonctionne sans réglage particulier.
+Upstream base is **hardcoded**: `https://generativelanguage.googleapis.com`. A Gemini quirk: the API key is most often passed **as a query parameter** (`?key=…`), not in a header. The relay forwards the path **and query string as-is**, so this works with no special handling.
 
-**Lecture de la conso** — `src/usage/google.rs`. Gemini a **trois formats** de réponse possibles, tous gérés (détection au premier octet) :
+**Usage parsing** — `src/usage/google.rs`. Gemini has **three possible** response formats, all handled (detected from the first byte):
 
-- **Flux SSE** (appel avec `alt=sse`) : des lignes `data: {chunk}`. Gemini n'émet que des lignes `data:` (pas de `event:`).
-- **Non-stream** : un seul objet JSON à la racine.
-- **Flux en tableau JSON** (streaming **sans** `alt=sse`) : le corps entier est un tableau `[ {chunk}, {chunk}, … ]`, parsé en fin de réponse.
+- **SSE stream** (calls with `alt=sse`): lines of `data: {chunk}`. Gemini only emits `data:` lines (no `event:`).
+- **Non-streaming**: a single JSON object at the root.
+- **JSON array stream** (streaming **without** `alt=sse`): the entire body is an array `[ {chunk}, {chunk}, … ]`, parsed once the response is complete.
 
-Dans tous les cas, le bloc `usageMetadata` est **à la racine** du chunk et porte des **totaux cumulés** ; en streaming il n'apparaît que sur le dernier chunk. On garde donc la **dernière valeur vue**, on ne somme jamais les chunks.
+In every case, the `usageMetadata` block sits **at the root** of the chunk and carries **cumulative totals**; in streaming mode it only appears on the last chunk. So we keep the **last value seen**, never sum across chunks.
 
-| Notion | Champ Gemini | Vers la mesure |
+| Concept | Gemini field | Maps to |
 |---|---|---|
-| Entrée | `promptTokenCount` | `tokens_in` |
-| Sortie « visible » | `candidatesTokenCount` | (partie de `tokens_out`) |
-| Raisonnement | `thoughtsTokenCount` | (partie de `tokens_out`) |
-| Cache lu | `cachedContentTokenCount` | `cache_read` |
-| Modèle | `modelVersion` | `model` |
+| Input | `promptTokenCount` | `tokens_in` |
+| Visible output | `candidatesTokenCount` | (part of `tokens_out`) |
+| Reasoning | `thoughtsTokenCount` | (part of `tokens_out`) |
+| Cache read | `cachedContentTokenCount` | `cache_read` |
+| Model | `modelVersion` | `model` |
 
-Deux subtilités propres à Gemini :
+Two subtleties specific to Gemini:
 
-- **La sortie additionne deux compteurs.** `tokens_out = candidatesTokenCount + thoughtsTokenCount` : les tokens de raisonnement (souvent absents) sont facturés en sortie, donc comptés avec. L'addition n'est faite que si au moins un des deux existe (pour ne pas transformer un « inconnu » en zéro), et elle sature au lieu de déborder si un amont renvoyait des compteurs énormes.
-- **Le cache est un sous-ensemble de l'entrée.** `cachedContentTokenCount` est déjà compris dans `promptTokenCount` : on le reporte tel quel dans `cache_read`, sans le retrancher de `tokens_in`. Comme OpenAI, Gemini n'a pas de « cache créé » → `cache_creation` reste vide.
+- **Output sums two counters.** `tokens_out = candidatesTokenCount + thoughtsTokenCount`: reasoning tokens (often absent) are billed as output, so they're counted together. The sum is only computed if at least one of the two is present (so an "unknown" doesn't get turned into a zero), and it saturates instead of overflowing if an upstream ever returned huge counters.
+- **The cache is a subset of the input.** `cachedContentTokenCount` is already included within `promptTokenCount`: it's reported as-is into `cache_read`, without subtracting it from `tokens_in`. Like OpenAI, Gemini has no "cache write" concept → `cache_creation` stays empty.
 
 ---
 
-## 3. Les deux contrats internes : `Provider` et `UsageParser`
+## 3. The two internal contracts: `Provider` and `UsageParser`
 
-Toute l'extensibilité tient sur **deux traits** (deux interfaces). Un fournisseur = une implémentation de chacun.
+All of the extensibility rests on **two traits** (two interfaces). A provider is one implementation of each.
 
-### Le trait `Provider` — le routage
+### The `Provider` trait — routing
 
-Défini dans `src/providers/mod.rs`. Son rôle : reconnaître les requêtes d'un fournisseur, dire son amont, et fabriquer son lecteur de conso.
+Defined in `src/providers/mod.rs`. Its job: recognize a provider's requests, report its upstream, and build its usage parser.
 
 ```rust
 pub trait Provider: Send + Sync {
-    /// Identifiant court ("anthropic", "openai", ...).
+    /// Short identifier ("anthropic", "openai", ...).
     fn id(&self) -> &'static str;
 
-    /// Cette requête est-elle pour ce fournisseur ? (routage par hôte/chemin)
+    /// Is this request for this provider? (routing by host/path)
     fn matches(&self, host: &str, path: &str) -> bool;
 
-    /// Base de l'API amont (ex. "https://api.anthropic.com").
+    /// Upstream API base (e.g. "https://api.anthropic.com").
     fn upstream_base(&self) -> &str;
 
-    /// Fabrique un lecteur de conso neuf pour une réponse.
+    /// Builds a fresh usage parser for a response.
     fn new_parser(&self) -> Box<dyn UsageParser>;
 
-    /// URL amont complète = base + chemin. (fournie par défaut, commune à tous)
+    /// Full upstream URL = base + path. (provided by default, common to all)
     fn upstream_url(&self, path: &str) -> String {
         format!("{}{}", self.upstream_base().trim_end_matches('/'), path)
     }
 }
 ```
 
-`upstream_url` est **fournie par défaut** (elle recolle la base — sans `/` final superflu — et le chemin) : un nouveau fournisseur n'a pas à l'écrire.
+`upstream_url` is **provided by default** (it stitches together the base — without a stray trailing `/` — and the path): a new provider doesn't need to write it.
 
-### Le trait `UsageParser` — la lecture des tokens
+### The `UsageParser` trait — token parsing
 
-Défini dans `src/usage/mod.rs`. Son rôle : avaler les morceaux de la réponse au fil de l'eau, et rendre la mesure quand elle est prête. C'est du **domaine pur** : aucun réseau, aucune connaissance du client ni du serveur. Juste « des octets → une `Usage` ».
+Defined in `src/usage/mod.rs`. Its job: consume the response in chunks as they arrive, and produce the measurement once it's ready. This is **pure domain logic**: no networking, no knowledge of the client or server. Just "bytes in → a `Usage` out."
 
 ```rust
 pub trait UsageParser: Send {
-    fn feed(&mut self, chunk: &[u8]);   // appelé pour chaque morceau de réponse
-    fn usage(&self) -> Option<Usage>;   // la mesure, quand elle est prête
+    fn feed(&mut self, chunk: &[u8]);   // called for each chunk of the response
+    fn usage(&self) -> Option<Usage>;   // the measurement, once it's ready
 }
 ```
 
-La mesure produite est la même struct pour tous les fournisseurs (`src/usage/mod.rs`) :
+The measurement produced is the same struct for every provider (`src/usage/mod.rs`):
 
 ```rust
 pub struct Usage {
@@ -167,40 +167,40 @@ pub struct Usage {
     pub model: Option<String>,
     pub tokens_in: Option<u64>,
     pub tokens_out: Option<u64>,
-    pub cache_creation: Option<u64>,   // souvent None (seul Anthropic le renseigne)
+    pub cache_creation: Option<u64>,   // often None (only Anthropic populates it)
     pub cache_read: Option<u64>,
 }
 ```
 
-C'est le serveur, pas le relais, qui calcule le coût et le CO₂ à partir de ces compteurs. Le relais se contente de **mesurer** : tokens et modèle, rien d'autre.
+It's the server, not the relay, that computes cost and CO₂ from these counters. The relay's only job is to **measure**: tokens and model, nothing else.
 
-### Comment les deux se rejoignent à l'exécution
+### How the two come together at runtime
 
-Le handler (`src/server/handler.rs`) orchestre, mais ne contient aucune règle propre à un fournisseur :
+The handler (`src/server/handler.rs`) orchestrates, but contains no provider-specific rules of its own:
 
-1. `catalog.route(host, path)` → le bon `Provider` (ou rejet si aucun).
-2. `provider.upstream_url(path)` → l'URL amont ; `provider.new_parser()` → un lecteur neuf.
-3. La requête part vers l'amont (`forward::send`), la réponse revient en flux.
-4. Le `tee` (`relay_stream`) renvoie chaque morceau au client **et** en donne une copie au lecteur (`feed`).
-5. À la fin du flux, `parser.usage()` donne la mesure ; le handler la logge et, si l'ingestion est configurée, la transforme en évènement envoyé au serveur.
+1. `catalog.route(host, path)` → the right `Provider` (or a rejection if none matches).
+2. `provider.upstream_url(path)` → the upstream URL; `provider.new_parser()` → a fresh parser.
+3. The request goes out to the upstream (`forward::send`), and the response streams back.
+4. The `tee` (`relay_stream`) forwards each chunk to the client **and** hands a copy to the parser (`feed`).
+5. At the end of the stream, `parser.usage()` yields the measurement; the handler logs it and, if ingestion is configured, turns it into an event sent to the server.
 
-Ajouter un fournisseur ne touche **ni** le handler, **ni** le `tee`, **ni** l'ingestion. C'est tout l'intérêt des deux traits.
+Adding a provider touches **neither** the handler, **nor** the `tee`, **nor** ingestion. That's the whole point of the two traits.
 
 ---
 
-## 4. Le catalogue : où les fournisseurs sont listés
+## 4. The catalog: where providers are listed
 
-Le catalogue (`src/providers/catalog.rs`) est la **liste** des fournisseurs connus, construite une fois au démarrage depuis la config :
+The catalog (`src/providers/catalog.rs`) is the **list** of known providers, built once at startup from the config:
 
 ```rust
 let providers: Vec<Box<dyn Provider>> = vec![
-    Box::new(Anthropic::new(config.upstream.clone())), // amont configurable
-    Box::new(OpenAi::new()),                           // amont fixe
-    Box::new(Gemini::new()),                           // amont fixe
+    Box::new(Anthropic::new(config.upstream.clone())), // configurable upstream
+    Box::new(OpenAi::new()),                           // fixed upstream
+    Box::new(Gemini::new()),                           // fixed upstream
 ];
 ```
 
-Pour router une requête, il interroge chaque fournisseur dans l'ordre et garde le **premier** dont `matches` répond vrai :
+To route a request, it queries each provider in order and keeps the **first** one whose `matches` returns true:
 
 ```rust
 pub fn route(&self, host: &str, path: &str) -> Option<&dyn Provider> {
@@ -211,36 +211,36 @@ pub fn route(&self, host: &str, path: &str) -> Option<&dyn Provider> {
 }
 ```
 
-Si aucun ne reconnaît la requête, `route` rend `None` et le handler répond une erreur (un 404) — **pas de forward aveugle**. L'ordre de la liste n'a d'importance que si deux `matches` se recouvraient ; aujourd'hui ils sont disjoints (chemins et hôtes distincts), donc l'ordre est sans effet.
+If none recognizes the request, `route` returns `None` and the handler responds with an error (a 404) — **no blind forwarding**. The list order only matters if two `matches` implementations were to overlap; today they're disjoint (distinct paths and hosts), so order has no effect.
 
-C'est ce fichier qu'on modifie pour brancher un nouveau fournisseur : **une ligne** dans le `vec!`.
+This is the file you edit to wire up a new provider: **one line** in the `vec!`.
 
 ---
 
-## 5. Ajouter un fournisseur (le pas-à-pas)
+## 5. Adding a provider (step by step)
 
-Trois étapes, trois endroits. Rien d'autre à toucher.
+Three steps, three places. Nothing else to touch.
 
-1. **Le lecteur** : `src/usage/<x>.rs` — implémente `UsageParser` (lit les tokens dans la réponse).
-2. **Le fournisseur** : `src/providers/<x>.rs` — implémente `Provider` (route + fabrique le lecteur).
-3. **Le catalogue** : **une ligne** dans `Catalog::from_config` (`src/providers/catalog.rs`).
+1. **The parser**: `src/usage/<x>.rs` — implements `UsageParser` (reads tokens out of the response).
+2. **The provider**: `src/providers/<x>.rs` — implements `Provider` (routing + builds the parser).
+3. **The catalog**: **one line** in `Catalog::from_config` (`src/providers/catalog.rs`).
 
-Et on déclare les deux nouveaux modules : ajouter `pub mod <x>;` dans `src/usage/mod.rs` et dans `src/providers/mod.rs`.
+And declare the two new modules: add `pub mod <x>;` in both `src/usage/mod.rs` and `src/providers/mod.rs`.
 
-### Étape 1 — le lecteur de conso
+### Step 1 — the usage parser
 
-Crée `src/usage/<x>.rs`. Le squelette ci-dessous reprend la structure des lecteurs existants (détection JSON vs SSE au premier octet, recollage des lignes SSE coupées entre deux morceaux, garde-fou mémoire). Adapte les noms de champs au format de ton fournisseur.
+Create `src/usage/<x>.rs`. The skeleton below follows the structure of the existing parsers (JSON vs. SSE detection from the first byte, reassembly of SSE lines split across chunks, a memory guard rail). Adapt the field names to your provider's format.
 
 ```rust
-//! Lecteur du format <X>. Lit les tokens dans la réponse (SSE et non-stream),
-//! sans jamais bloquer le client.
+//! Reader for the <X> format. Reads tokens out of the response (SSE and non-stream),
+//! without ever blocking the client.
 
 use super::{Usage, UsageParser};
 use serde_json::Value;
 
-/// Garde-fou mémoire : le bloc de conso utile est minuscule, on borne le buffer.
+/// Memory guard rail: the usage block is tiny, so we bound the buffer.
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
-/// BOM UTF-8 à ignorer en tête (sinon un JSON serait pris pour du SSE).
+/// UTF-8 BOM to ignore at the start (otherwise a JSON body could be mistaken for SSE).
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 #[derive(Default, PartialEq)]
@@ -253,11 +253,11 @@ pub struct XParser {
     model: Option<String>,
     tokens_in: Option<u64>,
     tokens_out: Option<u64>,
-    // ... ajoute les compteurs de cache si le fournisseur en a.
+    // ... add cache counters here if the provider has any.
 }
 
 impl XParser {
-    /// `{` = JSON non-stream, sinon = SSE.
+    /// `{` = non-stream JSON, otherwise = SSE.
     fn detect_mode(&mut self) {
         if self.mode != Mode::Unknown { return; }
         let bytes = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
@@ -270,7 +270,7 @@ impl XParser {
         }
     }
 
-    /// SSE : traiter les lignes complètes, garder le reliquat partiel.
+    /// SSE: process complete lines, keep the partial remainder.
     fn process_sse_lines(&mut self) {
         while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buffer.drain(..=pos).collect();
@@ -285,8 +285,8 @@ impl XParser {
         }
     }
 
-    /// Lit modèle + tokens depuis un objet (chunk SSE ou JSON non-stream).
-    /// À ADAPTER : les noms de champs de TON fournisseur.
+    /// Reads model + tokens from an object (SSE chunk or non-stream JSON).
+    /// TO ADAPT: the field names of YOUR provider.
     fn apply_event(&mut self, json: &Value) {
         if let Some(m) = json.get("model").and_then(Value::as_str) {
             self.model = Some(m.to_string());
@@ -301,7 +301,7 @@ impl XParser {
         }
     }
 
-    /// Non-stream : un seul objet JSON dans tout le buffer.
+    /// Non-stream: a single JSON object across the whole buffer.
     fn parse_raw(&self) -> Option<Usage> {
         let bytes = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
         let json: Value = serde_json::from_slice(bytes).ok()?;
@@ -323,7 +323,7 @@ impl UsageParser for XParser {
         self.buffer.extend_from_slice(chunk);
         self.detect_mode();
         if self.mode == Mode::Sse { self.process_sse_lines(); }
-        // En Raw, on parse à la fin, dans usage().
+        // In Raw mode, we parse at the end, in usage().
     }
 
     fn usage(&self) -> Option<Usage> {
@@ -341,24 +341,24 @@ impl UsageParser for XParser {
 }
 ```
 
-Quelques règles tirées des lecteurs existants, à garder en tête :
+A few rules drawn from the existing parsers, worth keeping in mind:
 
-- **Cumulatif vs additif.** Si le fournisseur envoie des totaux cumulés au fil du flux (cas d'Anthropic et de Gemini), garde la **dernière** valeur, ne somme pas. Si la conso n'arrive que sur un évènement terminal (cas de Responses), ne lis que celui-là.
-- **Pas de conso = pas de mesure.** Si la réponse ne contient aucun bloc de tokens (ex. streaming OpenAI sans `include_usage`), `usage()` doit rendre `None`. C'est un cas normal, pas une erreur.
-- **Le cache ne se retranche pas de l'entrée.** Quand un fournisseur expose des tokens « servis par le cache », ils sont en général déjà comptés dans l'entrée. On les reporte dans `cache_read` pour information.
+- **Cumulative vs. additive.** If the provider sends running totals as the stream progresses (Anthropic's and Gemini's case), keep the **latest** value, don't sum. If usage only arrives on a terminal event (the Responses case), read only that one.
+- **No usage = no measurement.** If the response contains no token block at all (e.g. OpenAI streaming without `include_usage`), `usage()` should return `None`. This is a normal case, not an error.
+- **The cache isn't subtracted from the input.** When a provider exposes tokens "served from cache," they're generally already counted within the input. We report them into `cache_read` for information only.
 
-### Étape 2 — le fournisseur (routage)
+### Step 2 — the provider (routing)
 
-Crée `src/providers/<x>.rs`. Pour un amont fixe (le cas le plus courant), copie le modèle d'OpenAI/Gemini :
+Create `src/providers/<x>.rs`. For a fixed upstream (the most common case), copy the OpenAI/Gemini pattern:
 
 ```rust
-//! Fournisseur <X>. Reconnaît ses requêtes et fabrique son lecteur de conso.
+//! Provider <X>. Recognizes its requests and builds its usage parser.
 
 use super::Provider;
 use crate::usage::x::XParser;
 use crate::usage::UsageParser;
 
-/// Base de l'API <X> (codée en dur).
+/// Base of the <X> API (hardcoded).
 const UPSTREAM_BASE: &str = "https://api.exemple.com";
 
 #[derive(Default)]
@@ -384,43 +384,43 @@ impl Provider for X {
 }
 ```
 
-Si l'amont doit être **configurable** (comme Anthropic), donne au fournisseur un champ `base: String` rempli depuis la config (via `X::new(base)`), et renvoie-le dans `upstream_base`.
+If the upstream needs to be **configurable** (like Anthropic), give the provider a `base: String` field populated from the config (via `X::new(base)`), and return it from `upstream_base`.
 
-Conseil pour `matches` : garde des critères **disjoints** de ceux des autres fournisseurs (chemins ou hôtes qui ne se recouvrent pas), pour ne pas dépendre de l'ordre dans le catalogue.
+Tip for `matches`: keep its criteria **disjoint** from the other providers' (non-overlapping paths or hosts), so you don't end up depending on catalog ordering.
 
-### Étape 3 — le catalogue (une ligne)
+### Step 3 — the catalog (one line)
 
-Dans `src/providers/catalog.rs`, ajoute le fournisseur à la liste de `from_config` :
+In `src/providers/catalog.rs`, add the provider to the `from_config` list:
 
 ```rust
 let providers: Vec<Box<dyn Provider>> = vec![
     Box::new(Anthropic::new(config.upstream.clone())),
     Box::new(OpenAi::new()),
     Box::new(Gemini::new()),
-    Box::new(X::new()),   // <-- la seule ligne à ajouter
+    Box::new(X::new()),   // <-- the only line to add
 ];
 ```
 
-Et l'import qui va avec, en haut du fichier (`use super::x::X;`).
+Plus the matching import at the top of the file (`use super::x::X;`).
 
-C'est tout. Le handler, le `tee`, l'ingestion : **inchangés**.
+That's it. The handler, the `tee`, ingestion: **all unchanged**.
 
-### Tester son fournisseur
+### Testing your provider
 
-Les lecteurs existants se testent **seuls**, sans réseau, sur des captures de réponses réelles (voir les `mod tests` dans chaque `src/usage/*.rs`). Reprends les mêmes cas pour ton fournisseur :
+The existing parsers are tested **in isolation**, with no network, against captured real responses (see the `mod tests` in each `src/usage/*.rs`). Reuse the same cases for your provider:
 
-- une réponse SSE complète ;
-- la **même** SSE coupée en deux au milieu (pour vérifier le recollage des lignes) ;
-- une réponse non-stream (JSON) ;
-- une réponse **sans** conso (doit rendre `None`) ;
-- le cas du cache, si le fournisseur en a un.
+- a complete SSE response;
+- the **same** SSE response split in two mid-stream (to check line reassembly);
+- a non-streaming (JSON) response;
+- a response **without** usage data (should return `None`);
+- the cache case, if your provider has one.
 
-Côté routage, ajoute un test dans `src/providers/<x>.rs` (ton `matches` reconnaît bien tes chemins/hôtes) et au besoin une assertion dans le test du catalogue (`route` renvoie le bon `id`).
+On the routing side, add a test in `src/providers/<x>.rs` (confirming your `matches` correctly recognizes your paths/hosts) and, if needed, an assertion in the catalog test (`route` returns the right `id`).
 
 ---
 
-## 6. Limites connues
+## 6. Known limitations
 
-- **Pas de surcharge des bases OpenAI et Gemini.** Leur amont est codé en dur dans le code (constante `UPSTREAM_BASE`). Seul Anthropic accepte `AERY_UPSTREAM`. Conséquence pratique : on **ne peut pas** rediriger OpenAI ou Gemini vers un faux serveur pour un test de bout en bout (comme on le fait pour Anthropic dans `tests/passthrough.rs`). Leurs lecteurs et leur routage restent testés isolément, mais le chemin complet « requête → relais → faux amont → mesure » n'est aujourd'hui couvert que pour Anthropic.
-- **Le streaming OpenAI a besoin d'une option côté client.** En Chat Completions, sans `stream_options.include_usage = true` dans la requête de l'outil, la réponse ne contient aucune conso : le relais n'a alors rien à mesurer. Ce n'est pas un défaut du relais, c'est le comportement de l'API OpenAI.
-- **La compression amont est décompressée pour la lecture.** Le relais retire l'`accept-encoding` du client (`src/forward.rs`) ; reqwest négocie alors lui-même la compression (client construit avec `gzip`/`brotli`/`deflate` dans `src/lib.rs`) et **décompresse** la réponse, si bien que le lecteur lit toujours du clair. reqwest retire aussi `content-encoding`/`content-length`, donc le client reçoit une réponse décompressée et cohérente. C'est un détail d'implémentation, pas un réglage : il n'y a rien à configurer par fournisseur.
+- **No override for the OpenAI and Gemini bases.** Their upstream is hardcoded (the `UPSTREAM_BASE` constant). Only Anthropic accepts `AERY_UPSTREAM`. The practical consequence: you **can't** redirect OpenAI or Gemini to a fake server for an end-to-end test (the way we do for Anthropic in `tests/passthrough.rs`). Their parsers and routing are still tested in isolation, but the full "request → relay → fake upstream → measurement" path is currently only covered for Anthropic.
+- **OpenAI streaming needs a client-side option.** In Chat Completions, without `stream_options.include_usage = true` in the tool's request, the response carries no usage data at all: the relay then has nothing to measure. This isn't a shortcoming of the relay — it's how the OpenAI API behaves.
+- **Upstream compression is decompressed for parsing.** The relay strips the client's `accept-encoding` (`src/forward.rs`); reqwest then negotiates compression on its own (the client is built with `gzip`/`brotli`/`deflate` in `src/lib.rs`) and **decompresses** the response, so the parser always reads plain text. reqwest also strips `content-encoding`/`content-length`, so the client receives a decompressed, consistent response. This is an implementation detail, not a setting — there's nothing to configure per provider.

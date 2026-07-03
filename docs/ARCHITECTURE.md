@@ -1,207 +1,207 @@
-# Architecture du relais (aery-proxy)
+# Relay Architecture (aery-proxy)
 
-> Comment ça marche **à l'intérieur**, pour les contributeurs. C'est le document de conception du relais open source : le principe de découpage, le rôle de chaque module, le cycle d'une requête, et les invariants à respecter quand on touche au code.
+> How it works **on the inside**, for contributors. This is the design document for the open-source relay: the module boundaries, what each piece is responsible for, the lifecycle of a request, and the invariants to respect when touching the code.
 >
-> Le mode d'emploi utilisateur : [README](../README.md). Les réglages : [CONFIGURATION.md](CONFIGURATION.md). Le modèle de sécurité : [SECURITY.md](SECURITY.md).
+> User-facing docs: [README](../README.md). Settings: [CONFIGURATION.md](CONFIGURATION.md). Security model: [SECURITY.md](SECURITY.md).
 
-Le relais est un proxy **local** en Rust. Il se place entre les outils IA d'un dev (Claude Code, Codex, et plus largement les clients OpenAI, Anthropic, Gemini) et les vraies API. Il transmet la requête telle quelle, et lit au passage **la consommation de tokens** dans la réponse — des métadonnées (modèle, tokens d'entrée/sortie, cache), **jamais le contenu des prompts**. Cette mesure part vers un tableau de bord cloud.
+The relay is a **local** Rust proxy. It sits between a developer's AI tools (Claude Code, Codex, and more broadly any OpenAI, Anthropic, or Gemini client) and the real APIs. It forwards the request unchanged, and reads **token usage** off the response as it goes by — metadata only (model, input/output tokens, cache), **never prompt content**. That measurement is shipped to a cloud dashboard.
 
-Deux idées tiennent tout le reste :
+Two ideas hold up everything else:
 
-1. **Un module = une responsabilité.** Chaque fichier a une seule raison de changer.
-2. **Ne jamais bloquer le trafic.** Mesurer la conso ne doit jamais ralentir ni casser ce que le client reçoit. Si la mesure échoue, on la perd en silence ; le client, lui, n'a rien remarqué.
-
----
-
-## 1. Les principes de découpage
-
-1. **Une responsabilité par module (SRP).** Le serveur change si le protocole d'écoute change ; un lecteur de conso change si le format d'un fournisseur change ; l'ingestion change si le contrat serveur change. Jamais les trois pour la même raison.
-
-2. **Ouvert à l'extension, fermé à la modification.** Ajouter un fournisseur d'IA = écrire deux petits fichiers (`providers/<x>.rs` et `usage/<x>.rs`) + une ligne au catalogue. On ne touche à rien d'autre. C'est la couture principale du projet.
-
-3. **Le cœur ne connaît pas le réseau.** Les règles — quel fournisseur, comment lire les tokens, la forme d'une mesure — ne dépendent ni de reqwest, ni de la config. Ce sont des valeurs et des fonctions pures, faciles à tester sans rien lancer.
-
-4. **Chemin chaud / chemin froid séparés.** La réponse renvoyée au client (chaud, sensible à la latence) ne doit jamais attendre la lecture des tokens ni l'envoi au cloud (froid). On sert le client d'abord ; le reste se fait à côté.
-
-5. **« Ne jamais bloquer » est un invariant, pas une option.** Toute erreur dans la mesure ou l'envoi est avalée et loggée, jamais propagée au client. Voir §6.
-
-6. **Tout est assemblé à un seul endroit.** `AppState::from_config` (dans `lib.rs`) construit les composants une fois et les passe au reste. Aucun module ne fabrique ses propres dépendances en cachette : c'est ce qui rend l'ensemble testable avec de faux serveurs.
+1. **One module, one responsibility.** Every file has exactly one reason to change.
+2. **Never block traffic.** Measuring usage must never slow down or break what the client receives. If the measurement fails, it's dropped silently — the client never notices.
 
 ---
 
-## 2. L'arborescence des modules
+## 1. Design principles
 
-Le projet suit le layout Rust standard **bibliothèque + binaire** : toute la logique vit dans la lib (`src/lib.rs` et ses modules), le binaire (`src/main.rs`) ne fait que router la commande. Ce découpage rend la logique testable de bout en bout (les tests dans `tests/` montent un vrai routeur sans ouvrir de socket).
+1. **Single Responsibility per module (SRP).** The server changes if the listening protocol changes; a usage reader changes if a provider's format changes; ingestion changes if the server contract changes. Never all three for the same reason.
+
+2. **Open for extension, closed for modification.** Adding an AI provider means writing two small files (`providers/<x>.rs` and `usage/<x>.rs`) plus one line in the catalog. Nothing else is touched. This is the project's main extension seam.
+
+3. **The core knows nothing about the network.** The rules — which provider, how to read tokens, the shape of a measurement — depend on neither reqwest nor config. They're pure values and functions, easy to test without spinning anything up.
+
+4. **Hot path and cold path are separate.** The response streamed back to the client (hot, latency-sensitive) must never wait on reading tokens or sending to the cloud (cold). The client is served first; everything else happens alongside.
+
+5. **"Never block" is an invariant, not an option.** Any error in measurement or delivery is swallowed and logged, never propagated to the client. See §6.
+
+6. **Everything is wired up in one place.** `AppState::from_config` (in `lib.rs`) builds the components once and hands them to the rest of the code. No module quietly constructs its own dependencies — that's what keeps the whole thing testable against fake servers.
+
+---
+
+## 2. Module tree
+
+The project follows the standard Rust **library + binary** layout: all the logic lives in the lib (`src/lib.rs` and its modules), and the binary (`src/main.rs`) does nothing but route the command. This split makes the logic testable end-to-end (the tests under `tests/` spin up a real router without opening a socket).
 
 ```
 src/
-  lib.rs             Le point d'assemblage : AppState, le client HTTP, build_router/run (réexportés).
-  main.rs            Binaire fin : lit la CLI et route vers run / supervise / setup / install / uninstall / status / service.
-  cli.rs             Définition de la ligne de commande (clap).
-  config.rs          Réglages : défauts < fichier ~/.aery/config.toml < variables d'environnement. Garde-fous TLS.
-  error.rs           Le type d'erreur (thiserror) et sa conversion en réponse HTTP (fail-open).
-  telemetry.rs       Les logs (tracing + RUST_LOG), sans aucun secret.
-  event.rs           UsageEvent : la forme exacte envoyée au serveur (le contrat, en camelCase).
-  forward.rs         Appel amont (reqwest) : envoie la requête, rend la réponse en flux.
-  tee.rs             Duplique le flux de réponse : chaque morceau → le client + le lecteur de conso.
-  ingest.rs          Envoi au serveur : file bornée + worker de fond (producteur-consommateur), fail-open.
-  setup.rs           `aery setup <clé>` : toute l'installation OSS en une commande.
-  supervisor.rs      Le watchdog : relance le relais s'il plante ou se fige. Std pur, zéro dépendance.
+  lib.rs             The assembly point: AppState, the HTTP client, build_router/run (re-exported).
+  main.rs            Thin binary: reads the CLI and routes to run / supervise / setup / install / uninstall / status / service.
+  cli.rs             Command-line definition (clap).
+  config.rs          Settings: defaults < ~/.aery/config.toml file < environment variables. TLS guardrails.
+  error.rs           The error type (thiserror) and its conversion into an HTTP response (fail-open).
+  telemetry.rs       Logging (tracing + RUST_LOG), with no secrets whatsoever.
+  event.rs           UsageEvent: the exact shape sent to the server (the contract, in camelCase).
+  forward.rs         Upstream call (reqwest): sends the request, returns the response as a stream.
+  tee.rs             Duplicates the response stream: each chunk → the client + the usage reader.
+  ingest.rs          Delivery to the server: bounded queue + background worker (producer-consumer), fail-open.
+  setup.rs           `aery setup <key>`: the entire OSS install in one command.
+  supervisor.rs      The watchdog: restarts the relay if it crashes or freezes. Pure std, zero dependencies.
 
   server/
-    mod.rs           build_router() + run() (écoute sur le port + arrêt propre au Ctrl+C).
-    handler.rs       Orchestre UNE requête : route → forward → tee → mesure. Aucune règle métier.
+    mod.rs           build_router() + run() (listens on the port + clean shutdown on Ctrl+C).
+    handler.rs       Orchestrates ONE request: route → forward → tee → measure. No business logic.
 
-  providers/         Routage + fournisseurs (Strategy + Registry).
-    mod.rs           Le trait Provider (+ upstream_url, fourni par défaut).
-    catalog.rs       Catalog : construit depuis la config ; route(host, path) → le bon Provider.
-    anthropic.rs     Fournisseur Anthropic / Claude (base amont configurable + fabrique du lecteur).
-    openai.rs        Fournisseur OpenAI (Chat Completions + Responses, base amont fixe).
-    google.rs        Fournisseur Google Gemini (generateContent + streaming, base amont fixe).
+  providers/         Routing + providers (Strategy + Registry).
+    mod.rs           The Provider trait (+ upstream_url, provided by default).
+    catalog.rs       Catalog: built from config; route(host, path) → the right Provider.
+    anthropic.rs     Anthropic / Claude provider (configurable upstream base + reader factory).
+    openai.rs        OpenAI provider (Chat Completions + Responses, fixed upstream base).
+    google.rs        Google Gemini provider (generateContent + streaming, fixed upstream base).
 
-  usage/             Lecture des tokens (un lecteur par format).
-    mod.rs           La struct Usage (la mesure brute) + le trait UsageParser.
-    anthropic.rs     Lecteur Anthropic (SSE + JSON non-stream).
-    openai.rs        Lecteur OpenAI (Chat + Responses, SSE + JSON).
-    google.rs        Lecteur Gemini (SSE alt=sse + tableau JSON + JSON non-stream).
+  usage/             Token reading (one reader per format).
+    mod.rs           The Usage struct (the raw measurement) + the UsageParser trait.
+    anthropic.rs     Anthropic reader (SSE + non-streaming JSON).
+    openai.rs        OpenAI reader (Chat + Responses, SSE + JSON).
+    google.rs        Gemini reader (SSE alt=sse + JSON array + non-streaming JSON).
 
-  install/           `aery install` : brancher les outils sur le relais (Strategy par outil).
-    mod.rs           Le trait Tool + le registre (all_tools) + les commandes (status/install/uninstall).
-    claude_code.rs   Adaptateur Claude Code (env.ANTHROPIC_BASE_URL dans ~/.claude/settings.json).
-    codex.rs         Adaptateur Codex (provider `aery` dans ~/.codex/config.toml, via toml_edit).
-    state.rs         Réversibilité : mémorise l'état d'avant (~/.aery/state.json, enum Recorded).
+  install/           `aery install`: wiring tools up to the relay (Strategy per tool).
+    mod.rs           The Tool trait + the registry (all_tools) + the commands (status/install/uninstall).
+    claude_code.rs   Claude Code adapter (env.ANTHROPIC_BASE_URL in ~/.claude/settings.json).
+    codex.rs         Codex adapter (`aery` provider in ~/.codex/config.toml, via toml_edit).
+    state.rs         Reversibility: records the prior state (~/.aery/state.json, Recorded enum).
 
-  service/           `aery service` : démarrage auto à l'ouverture de session (Strategy par OS).
-    mod.rs           Le trait ServiceManager + les commandes.
-    windows.rs       Clé HKCU…\Run → wscript + un .vbs caché → lance `aery supervise`, sans fenêtre, sans admin.
+  service/           `aery service`: auto-start on session login (Strategy per OS).
+    mod.rs           The ServiceManager trait + the commands.
+    windows.rs       HKCU…\Run key → wscript + a hidden .vbs → launches `aery supervise`, no window, no admin rights.
     macos.rs         LaunchAgent (RunAtLoad + KeepAlive).
-    linux.rs         Service utilisateur systemd (Restart=always).
+    linux.rs         systemd user service (Restart=always).
 
 tests/
-  passthrough.rs     Intégration : requête → relais → faux upstream → mesure livrée au faux serveur (dont un cas gzip).
-  install.rs         Intégration : install Claude Code (préserve l'existant + uninstall réversible).
+  passthrough.rs     Integration: request → relay → fake upstream → measurement delivered to the fake server (including a gzip case).
+  install.rs         Integration: Claude Code install (preserves existing config + reversible uninstall).
 
-.github/workflows/ci.yml   CI : fmt + clippy (pedantic) + tests (Linux/macOS/Windows) + audit RustSec.
+.github/workflows/ci.yml   CI: fmt + clippy (pedantic) + tests (Linux/macOS/Windows) + RustSec audit.
 ```
 
-> **Ce qui existe vs ce qui est prévu.** Tout ce qui précède existe en code. Le découpage est volontairement prêt à accueillir des fonctions « entreprise » qui **ne sont pas encore écrites** : un *kill-switch* piloté par le serveur (couper le trafic à distance) et une attribution d'identité côté entreprise (rattacher une mesure à un utilisateur d'un annuaire). En OSS, il n'y a ni l'un ni l'autre : l'attribution est portée par la clé locale du compte, et le relais ne fait jamais de blocage. Les coutures (un nouveau module, sans toucher au handler) existent pour les ajouter plus tard sans rien casser.
+> **What exists vs. what's planned.** Everything above exists in code today. The module boundaries are deliberately laid out to accommodate "enterprise" features that **haven't been written yet**: a server-driven *kill switch* (cutting off traffic remotely) and enterprise-side identity attribution (tying a measurement to a directory user). Neither exists in OSS — attribution rides on the local account key, and the relay never blocks traffic. The seams (a new module, no changes to the handler) are there so these can be added later without breaking anything.
 
 ---
 
-## 3. Chaque brique, sa responsabilité unique
+## 3. Every piece, one responsibility
 
-Pour chaque module : **ce qu'il fait**, **ce qu'il ne fait pas** (le garde-fou SRP), **ce dont il dépend**.
+For each module: **what it does**, **what it doesn't do** (the SRP guardrail), **what it depends on**.
 
 ### `config`
-- **Fait :** lit les réglages selon une priorité claire — valeurs par défaut, recouvertes par le fichier `~/.aery/config.toml`, recouvertes par les variables d'environnement (`PROXY_PORT`, `AERY_UPSTREAM`, `AERY_INGEST_URL`, `AERY_INGEST_KEY`). Produit un `Config` (port, amont par défaut, URL et clé d'ingestion). Contient aussi les garde-fous TLS (`is_tls_safe`) et l'écriture de la config par `aery setup` (`write_ingest`).
-- **Ne fait pas :** aucune logique réseau ; ne décide d'aucun routage.
-- **Dépend de :** les libs de parsing (`toml_edit`, `dirs`).
+- **Does:** reads settings with a clear priority — defaults, overridden by the `~/.aery/config.toml` file, overridden by environment variables (`PROXY_PORT`, `AERY_UPSTREAM`, `AERY_INGEST_URL`, `AERY_INGEST_KEY`). Produces a `Config` (port, default upstream, ingestion URL and key). Also holds the TLS guardrails (`is_tls_safe`) and the config-writing logic used by `aery setup` (`write_ingest`).
+- **Does not:** contain any network logic; make any routing decisions.
+- **Depends on:** parsing libraries (`toml_edit`, `dirs`).
 
 ### `server`
-- **Fait :** tient le socket (`127.0.0.1:<port>`), accepte les requêtes, et appelle `handler::handle` pour chacune. La construction du routeur (`build_router`) est séparée de l'écoute (`run`) pour pouvoir tester hors-réseau. Arrêt propre au Ctrl+C (les requêtes en cours se terminent).
-- **Ne fait pas :** ne sait pas ce qu'est un fournisseur ni un token. Juste « écouter et déléguer ». Le routeur utilise un `fallback` : **toute** requête, quel que soit le chemin, passe par le handler.
-- **Dépend de :** `handler`.
+- **Does:** owns the socket (`127.0.0.1:<port>`), accepts requests, and calls `handler::handle` for each one. Router construction (`build_router`) is kept separate from listening (`run`) so it can be tested off-network. Shuts down cleanly on Ctrl+C (in-flight requests finish).
+- **Does not:** know what a provider or a token is. Just "listen and delegate." The router uses a `fallback`: **every** request, whatever the path, goes through the handler.
+- **Depends on:** `handler`.
 
-### `handler` (l'orchestrateur)
-- **Fait :** déroule le cycle d'une requête en appelant les autres briques dans l'ordre (§4). Lit le contexte de la mesure (en-têtes `host`, `user-agent`) avant de consommer la requête, mesure la latence au bon endroit, et prépare le petit *callback* de fin (logger + envoyer à l'ingest).
-- **Ne fait pas :** **aucune règle métier lui-même** — il ne parse pas, ne route pas, ne calcule rien. Il coordonne. C'est le test décisif du SRP : si on se met à ajouter de la logique ici, c'est qu'elle manque ailleurs.
-- **Dépend de :** `catalog`, `forward`, `tee`, `usage`, `event`, `ingest` (tous reçus via `AppState`).
+### `handler` (the orchestrator)
+- **Does:** drives a request through its lifecycle by calling the other pieces in order (§4). Reads the measurement context (`host`, `user-agent` headers) before consuming the request, captures latency at the right point, and prepares the small end-of-stream *callback* (log + send to ingest).
+- **Does not:** contain **any business logic of its own** — no parsing, no routing, no computing. It coordinates. This is the litmus test for SRP: if logic starts creeping in here, it's missing somewhere else.
+- **Depends on:** `catalog`, `forward`, `tee`, `usage`, `event`, `ingest` (all received via `AppState`).
 
 ### `providers` (catalog + traits)
-- **Fait :** à partir de l'hôte/chemin d'une requête, dit **quel fournisseur** la prend en charge (et son URL amont), ou rien si aucun ne la reconnaît. Chaque fournisseur sait aussi fabriquer **son** lecteur de conso.
-- **Ne fait pas :** ne lit pas les tokens lui-même (il fournit le lecteur) ; ne fait aucun I/O réseau.
-- **Dépend de :** `usage` (les traits) et `config` (pour construire le catalogue).
-- **Détail sécurité :** une requête non reconnue n'est **jamais** transmise « à l'aveugle » à un amont par défaut. Le catalogue rend « aucun fournisseur » et le handler répond une erreur (voir `error`). On ne risque donc pas de relayer une clé API vers un hôte qu'on n'a pas identifié.
+- **Does:** given a request's host/path, decides **which provider** handles it (and its upstream URL), or nothing if none recognizes it. Each provider also knows how to build **its own** usage reader.
+- **Does not:** read tokens itself (it supplies the reader); perform any network I/O.
+- **Depends on:** `usage` (the traits) and `config` (to build the catalog).
+- **Security note:** an unrecognized request is **never** blindly forwarded to a default upstream. The catalog returns "no provider" and the handler responds with an error (see `error`). This means there's no risk of relaying an API key to a host we haven't identified.
 
 ### `forward`
-- **Fait :** envoie la requête à la vraie IA et rend la **réponse en flux** (statut, en-têtes, corps streamé). Recopie les en-têtes du client en retirant ceux qui se recalculent (`host`, `content-length`, `transfer-encoding`) et `accept-encoding` (voir la décompression, §7).
-- **Ne fait pas :** ne lit pas la conso ; ne choisit pas le fournisseur (on lui donne l'URL déjà calculée).
-- **Dépend de :** `reqwest`, le type d'erreur.
-- **Garde-fou :** le corps de requête lu en mémoire est borné (8 Mo) pour qu'un client local ne puisse pas faire allouer n'importe quoi.
+- **Does:** sends the request to the real AI provider and returns the **streamed response** (status, headers, streamed body). Copies the client's headers, dropping the ones that get recomputed (`host`, `content-length`, `transfer-encoding`) plus `accept-encoding` (see decompression, §7).
+- **Does not:** read usage; choose the provider (it's handed the already-resolved URL).
+- **Depends on:** `reqwest`, the error type.
+- **Guardrail:** the request body read into memory is capped (8 MB) so a local client can't force unbounded allocation.
 
-### `tee` (le point délicat, isolé)
-- **Fait :** pour chaque morceau du flux amont, le **renvoie au client immédiatement** ET en **donne une copie au lecteur de conso**. La mesure est remise au callback **au plus une fois** : à la fin normale du flux, ou — pour ne rien perdre — au `Drop` si le client coupe avant la fin. Au passage, il recopie les en-têtes de la réponse amont vers le client en retirant les en-têtes « hop-by-hop » (`connection`, `content-length`, `transfer-encoding`, `keep-alive`, `upgrade`), qu'axum recalcule.
-- **Ne fait pas :** ne **sait pas** ce que les octets veulent dire (c'est le rôle du lecteur). Il duplique, point. Cette séparation est exactement ce qui garde le chemin chaud rapide : nourrir le lecteur est une lecture passive qui ne peut ni retarder ni casser le morceau renvoyé au client.
-- **Dépend de :** `usage` (le trait du lecteur).
-- **Garde-fou :** la réponse renvoyée au client est bornée (128 Mo) — anti-« bombe de décompression » d'un amont hostile.
+### `tee` (the delicate part, kept isolated)
+- **Does:** for every chunk of the upstream stream, **forwards it to the client immediately** AND **hands a copy to the usage reader**. The measurement is delivered to the callback **at most once**: at the stream's normal end, or — to avoid losing anything — on `Drop` if the client disconnects early. Along the way, it copies the upstream response headers to the client, stripping the "hop-by-hop" headers (`connection`, `content-length`, `transfer-encoding`, `keep-alive`, `upgrade`) that axum recomputes.
+- **Does not:** know **what** the bytes mean (that's the reader's job). It just duplicates, full stop. This separation is exactly what keeps the hot path fast: feeding the reader is a passive read that can neither delay nor break the chunk sent back to the client.
+- **Depends on:** `usage` (the reader trait).
+- **Guardrail:** the response streamed back to the client is capped (128 MB) — a defense against a "decompression bomb" from a hostile upstream.
 
-### `usage` (un lecteur par fournisseur)
-- **Fait :** `feed(&[u8])` avale les morceaux (les recolle, repère les lignes `data:` en SSE), `usage()` rend la mesure quand elle est prête. Chaque fichier connaît **un seul** format et normalise vers la même struct `Usage` (provider, modèle, tokens in/out, cache). Domaine pur.
-- **Ne fait pas :** ne touche pas au réseau ; ne connaît ni le client ni le serveur. Juste « des octets → une `Usage` ».
-- **Dépend de :** `serde_json`, rien d'autre. **Testable avec des captures réelles** (chaque lecteur a ses tests, dont le cas « flux coupé en deux » et le cas « pas d'usage »).
-- **Détail :** chaque lecteur détecte le format au premier octet utile (`{` = JSON, `[` = tableau JSON pour Gemini, sinon SSE), ignore un éventuel BOM UTF-8, et borne son buffer (16 Mo).
+### `usage` (one reader per provider)
+- **Does:** `feed(&[u8])` consumes chunks (reassembling them, spotting `data:` lines in SSE), `usage()` returns the measurement once it's ready. Each file understands **exactly one** format and normalizes it to the same `Usage` struct (provider, model, input/output tokens, cache). Pure domain logic.
+- **Does not:** touch the network; know anything about the client or the server. Just "bytes in, `Usage` out."
+- **Depends on:** `serde_json`, nothing else. **Testable against real captures** (every reader has its own tests, including the "stream split mid-chunk" case and the "no usage" case).
+- **Detail:** each reader detects the format from the first meaningful byte (`{` = JSON, `[` = JSON array for Gemini, otherwise SSE), skips an optional UTF-8 BOM, and caps its buffer (16 MB).
 
 ### `event` + `ingest`
-- **`event` fait :** définit `UsageEvent`, la forme exacte envoyée au serveur (champs en camelCase via serde, calqués sur le contrat). Valeur pure, construite depuis une `Usage` + le contexte (hôte amont, app source, latence). En OSS, `toolStatus` vaut toujours `"unknown"` (pas de classification approuvé/shadow).
-- **`ingest` fait :** prend des `UsageEvent` et les **livre au serveur sans bloquer l'appelant**. Le handler (producteur) dépose dans une file bornée (capacité 1024) ; un worker de fond (consommateur) draine la file et POSTe. File pleine ou worker mort → on abandonne la mesure (fail-open). Timeout court (5 s), **aucun retry** en v1.
-- **Ne fait pas :** ne bloque jamais le chemin de la réponse ; ne calcule pas le coût (c'est le serveur). Si l'ingestion n'est pas configurée (`AERY_INGEST_URL` absent), `Ingest` vaut `None` et le relais se contente de logger la mesure.
-- **Dépend de :** `reqwest`, `config`, `event`.
+- **`event` does:** defines `UsageEvent`, the exact shape sent to the server (camelCase fields via serde, matching the contract). A pure value, built from a `Usage` plus context (upstream host, source app, latency). In OSS, `toolStatus` is always `"unknown"` (no approved/shadow classification).
+- **`ingest` does:** takes `UsageEvent`s and **delivers them to the server without blocking the caller**. The handler (producer) drops events into a bounded queue (capacity 1024); a background worker (consumer) drains the queue and POSTs. Full queue or dead worker → the measurement is dropped (fail-open). Short timeout (5s), **no retries** in v1.
+- **Does not:** ever block the response path; compute cost (that's the server's job). If ingestion isn't configured (`AERY_INGEST_URL` unset), `Ingest` is `None` and the relay just logs the measurement.
+- **Depends on:** `reqwest`, `config`, `event`.
 
 ### `telemetry`
-- **Fait :** configure les logs (`tracing`), avec la verbosité de `RUST_LOG` (défaut `info`).
-- **Ne fait pas :** ne logge **jamais** un corps de requête ni un en-tête sensible (`Authorization`, `x-api-key`). Aucune fuite de secret possible par les logs.
+- **Does:** sets up logging (`tracing`), with verbosity controlled by `RUST_LOG` (default `info`).
+- **Does not:** **ever** log a request body or a sensitive header (`Authorization`, `x-api-key`). No secret can leak through the logs.
 
 ### `error`
-- **Fait :** un seul type d'erreur (`RelayError`) et sa conversion en réponse HTTP. Amont injoignable ou corps illisible → `502 Bad Gateway` ; requête non routable → `404 Not Found`.
-- **Ne fait pas :** ne plante jamais le serveur. Une erreur devient une réponse propre ; le processus continue de tourner.
+- **Does:** a single error type (`RelayError`) and its conversion into an HTTP response. Unreachable upstream or unreadable body → `502 Bad Gateway`; unroutable request → `404 Not Found`.
+- **Does not:** ever crash the server. An error becomes a clean response; the process keeps running.
 
-### `supervisor` (fiabilité — hors du chemin de données)
-- **Fait :** lance le relais (`aery run`) en **processus enfant** et le **relance** s'il s'arrête (crash, panic, échec de *bind*) ou cesse de répondre (sonde TCP du port). Entre deux relances, un *backoff* exponentiel borné (1 s → 30 s), remis à zéro dès que le relais a tourné sainement assez longtemps. C'est ce qui rend le relais « increvable » côté Windows **sans droits admin** (détails §5).
-- **Ne fait pas :** ne touche **pas** au trafic ; il ignore tout des requêtes. **Std pur, zéro dépendance** — plus il est bête, plus il est fiable.
-- **Dépend de :** `config` (le port à sonder). Sur Windows seulement, le crate `win32job` pour le Job Object.
+### `supervisor` (reliability — outside the data path)
+- **Does:** launches the relay (`aery run`) as a **child process** and **restarts** it if it stops (crash, panic, failed *bind*) or stops responding (TCP probe on the port). Between restarts, a bounded exponential *backoff* (1s → 30s), reset once the relay has run healthily for long enough. This is what makes the relay "unkillable" on Windows **without admin rights** (details in §5).
+- **Does not:** touch traffic in any way; it knows nothing about requests. **Pure std, zero dependencies** — the dumber it is, the more reliable it is.
+- **Depends on:** `config` (the port to probe). On Windows only, the `win32job` crate for the Job Object.
 
-### `setup` (le parcours OSS en une commande)
-- **Fait :** `aery setup <clé>` enchaîne tout pour l'utilisateur — décoder la clé du tableau de bord (un jeton `aery_…` qui encode, en base64url, l'URL d'ingestion et le secret), écrire `~/.aery/config.toml`, brancher les outils détectés, activer le démarrage auto, et lancer le relais.
-- **Ne fait pas :** rien de plus que d'orchestrer `config`, `install` et `service`. Le jeton est traité comme une **entrée non fiable** : on préfère le lire sur l'entrée standard (`echo <jeton> | aery setup`) ou via la variable `AERY_TOKEN` plutôt qu'en argument (qui reste dans l'historique du shell et est visible des autres processus), et on valide l'URL d'ingestion avant de l'écrire.
+### `setup` (the one-command OSS onboarding flow)
+- **Does:** `aery setup <key>` chains everything together for the user — decoding the dashboard key (an `aery_…` token that base64url-encodes the ingestion URL and secret), writing `~/.aery/config.toml`, wiring up detected tools, enabling auto-start, and launching the relay.
+- **Does not:** do anything beyond orchestrating `config`, `install`, and `service`. The token is treated as **untrusted input**: it's preferably read from standard input (`echo <token> | aery setup`) or the `AERY_TOKEN` variable rather than as an argument (which lingers in shell history and is visible to other processes), and the ingestion URL it encodes is validated before being written.
 
-### `install` et `service` (à côté du chemin de données)
-- **`install` fait :** brancher/débrancher les outils IA de la machine sur le relais, de façon **réversible**. Même structure que les providers (Strategy + Registry) : un adaptateur par outil (`claude_code`, `codex`), qui sait se détecter, dire s'il est branché, et (dé)brancher. Claude Code passe par `env.ANTHROPIC_BASE_URL` dans `~/.claude/settings.json` ; Codex par un provider `aery` (`model_providers.aery`) dans `~/.codex/config.toml`. La réversibilité passe par `state.rs`, qui note l'état d'avant dans `~/.aery/state.json` — l'`uninstall` restaure exactement la config initiale.
-- **`service` fait :** enregistrer le démarrage automatique à l'ouverture de session, avec une implémentation par OS (Strategy) : clé Run (Windows), LaunchAgent (macOS), service utilisateur systemd (Linux). Toujours au niveau **utilisateur**, jamais SYSTEM : le relais sert les outils locaux de l'utilisateur et lit SA config.
+### `install` and `service` (alongside the data path)
+- **`install` does:** wire up / unwire the machine's AI tools to the relay, **reversibly**. Same structure as the providers (Strategy + Registry): one adapter per tool (`claude_code`, `codex`), each able to detect itself, report whether it's wired up, and (un)wire itself. Claude Code goes through `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`; Codex through an `aery` provider (`model_providers.aery`) in `~/.codex/config.toml`. Reversibility is handled by `state.rs`, which records the prior state in `~/.aery/state.json` — `uninstall` restores the original config exactly.
+- **`service` does:** register auto-start on session login, with one implementation per OS (Strategy): Run key (Windows), LaunchAgent (macOS), systemd user service (Linux). Always at the **user** level, never SYSTEM: the relay serves the user's local tools and reads THEIR config.
 
 ---
 
-## 4. Le cycle d'une requête
+## 4. The lifecycle of a request
 
-C'est le cœur. Une requête entre, traverse le relais, et ressort vers la vraie IA ; la mesure est lue en chemin, sans jamais ralentir la réponse.
+This is the core of the system. A request comes in, flows through the relay, and goes out to the real AI provider; the measurement is read along the way, without ever slowing down the response.
 
 ```mermaid
 flowchart TB
-  client["Outil IA (Claude Code, Codex…)"] -->|requête| server
-  server["server\ntient le port"] --> handler
+  client["AI tool (Claude Code, Codex…)"] -->|request| server
+  server["server\nholds the port"] --> handler
 
-  subgraph hot["Chemin chaud — sensible à la latence"]
-    handler["handler\norchestre"]
-    catalog["catalog\nquel fournisseur ?"]
-    forward["forward\nappelle la vraie IA"]
-    tee["tee\nduplique chaque morceau"]
+  subgraph hot["Hot path — latency-sensitive"]
+    handler["handler\norchestrates"]
+    catalog["catalog\nwhich provider?"]
+    forward["forward\ncalls the real AI"]
+    tee["tee\nduplicates each chunk"]
     handler -->|1. route host/path| catalog
     handler -->|2. send| forward
-    handler -->|3. wrap la réponse| tee
+    handler -->|3. wrap the response| tee
   end
 
-  forward -->|réponse en flux| tee
-  tee -->|chaque morceau, tout de suite| client
+  forward -->|streamed response| tee
+  tee -->|each chunk, right away| client
 
-  subgraph cold["Chemin froid — best-effort, ne bloque jamais"]
-    usage["usage\nlit les tokens"]
+  subgraph cold["Cold path — best-effort, never blocks"]
+    usage["usage\nreads the tokens"]
     event["event\nUsageEvent"]
-    ingest["ingest\nfile + worker"]
-    cloud["Tableau de bord cloud"]
-    tee -.->|copie de chaque morceau| usage
-    usage -.->|mesure prête| event
-    event -.->|dépose sans attendre| ingest
+    ingest["ingest\nqueue + worker"]
+    cloud["Cloud dashboard"]
+    tee -.->|copy of each chunk| usage
+    usage -.->|measurement ready| event
+    event -.->|drops without waiting| ingest
     ingest -.->|POST| cloud
   end
 ```
 
-Étape par étape, côté handler :
+Step by step, from the handler's point of view:
 
-1. **Router.** Le catalogue regarde l'hôte et le chemin et rend le `Provider` qui reconnaît la requête. Aucun match → on rejette (404), jamais de forward aveugle.
-2. **Transmettre.** `forward` envoie la requête à l'URL amont du fournisseur et rend la réponse en flux. La **latence** est capturée ici (requête → premier octet de réponse), pas à la fin du flux : sinon on mesurerait la durée totale de génération, qui dépend de la taille de la sortie.
-3. **Préparer la fin.** Le handler crée un petit callback « quand la mesure est prête » : il loggue la conso et, si l'ingestion est configurée, construit l'`UsageEvent` et le dépose dans la file.
-4. **Renvoyer en lisant au passage.** `tee` enveloppe la réponse amont avec le lecteur du fournisseur. Chaque morceau part au client tout de suite ; une copie nourrit le lecteur. À la fin du flux (ou au `Drop` si le client coupe), le callback est appelé une fois.
+1. **Route.** The catalog looks at the host and path and returns the `Provider` that recognizes the request. No match → reject with 404, never a blind forward.
+2. **Forward.** `forward` sends the request to the provider's upstream URL and returns the response as a stream. **Latency** is captured here (request → first byte of response), not at the end of the stream — otherwise it would measure total generation time, which depends on output size.
+3. **Prepare the ending.** The handler creates a small "when the measurement is ready" callback: it logs the usage and, if ingestion is configured, builds the `UsageEvent` and drops it into the queue.
+4. **Return the response while reading along the way.** `tee` wraps the upstream response with the provider's reader. Every chunk goes to the client right away; a copy feeds the reader. At the end of the stream (or on `Drop` if the client disconnects), the callback fires exactly once.
 
-Le séquencement « qui appelle qui » :
+The call sequence, who calls whom:
 
 ```mermaid
 sequenceDiagram
@@ -210,163 +210,163 @@ sequenceDiagram
   participant C as catalog
   participant F as forward
   participant T as tee
-  participant U as usage (lecteur)
+  participant U as usage (reader)
   participant I as ingest
   S->>H: handle(req)
-  H->>C: route(host, path) → Provider + URL amont
-  H->>F: send(req, URL) → réponse en flux
-  Note over H: latence mesurée ici (réponse reçue)
-  H->>C: new_parser() → un lecteur de conso neuf
-  H->>T: relay_stream(réponse, lecteur, callback)
-  Note over T,U: chaque morceau : client d'abord, puis feed(lecteur)
-  T-->>S: flux renvoyé au client (chemin chaud)
-  U-->>H: usage prête → construit UsageEvent
-  H-)I: send(event) (chemin froid, sans bloquer)
+  H->>C: route(host, path) → Provider + upstream URL
+  H->>F: send(req, URL) → streamed response
+  Note over H: latency measured here (response received)
+  H->>C: new_parser() → a fresh usage reader
+  H->>T: relay_stream(response, reader, callback)
+  Note over T,U: each chunk: client first, then feed(reader)
+  T-->>S: stream returned to the client (hot path)
+  U-->>H: usage ready → builds UsageEvent
+  H-)I: send(event) (cold path, non-blocking)
 ```
 
-Chaque acteur fait **son seul job**. Le handler ne fait que les enchaîner — il ne contient ni parsing, ni routage, ni calcul.
+Every actor does **exactly one job**. The handler only chains them together — it contains no parsing, no routing, no computation.
 
 ---
 
-## 5. Le superviseur et le watchdog
+## 5. The supervisor and the watchdog
 
-Le relais doit survivre aux crashes et aux gels sans qu'on ait à y penser, et idéalement **sans demander de droits admin**. C'est le rôle de `supervisor`.
+The relay needs to survive crashes and freezes without anyone having to think about it, and ideally **without requiring admin rights**. That's `supervisor`'s job.
 
-`aery supervise` lance `aery run` en processus enfant et le surveille en boucle. Deux pannes sont couvertes :
+`aery supervise` launches `aery run` as a child process and watches it in a loop. Two kinds of failure are covered:
 
-| Panne | Comment on la détecte | Réaction |
+| Failure | How it's detected | Reaction |
 |---|---|---|
-| **Arrêt** (crash, panic, échec de *bind*) | `try_wait` voit le processus terminé | relance après *backoff* |
-| **Gel** (le processus vit mais n'accepte plus de connexion) | sonde TCP du port : 3 échecs consécutifs | on tue l'enfant (ce qui déclenche une relance propre) |
+| **Stopped** (crash, panic, failed *bind*) | `try_wait` sees the process has exited | restart after *backoff* |
+| **Frozen** (process is alive but no longer accepts connections) | TCP probe on the port: 3 consecutive failures | the child is killed (which triggers a clean restart) |
 
-Entre deux relances, le *backoff* exponentiel borné (1 s, 2 s, 4 s… plafonné à 30 s) évite l'emballement si le relais crashe aussitôt lancé. Il est remis à zéro dès que le relais a tenu sainement (≥ 45 s) : une panne ponctuelle ne pénalise pas les relances suivantes. Un délai de grâce au démarrage (10 s) laisse le temps au relais de se lier au port avant qu'on commence à le sonder. Si le port répond déjà au démarrage, le superviseur ne lance pas de seconde instance (qui échouerait au *bind* en boucle).
+Between restarts, a bounded exponential *backoff* (1s, 2s, 4s… capped at 30s) prevents a runaway loop if the relay crashes right after launch. It resets to zero once the relay has stayed healthy long enough (≥ 45s): a one-off failure doesn't penalize subsequent restarts. A startup grace period (10s) gives the relay time to bind to the port before probing begins. If the port is already responding at startup, the supervisor doesn't launch a second instance (which would just fail to *bind* in a loop).
 
-### Le Job Object Windows (anti-orphelin)
+### The Windows Job Object (anti-orphan)
 
-Un watchdog qui meurt brutalement peut laisser derrière lui un enfant orphelin qui squatte le port — au prochain lancement, le nouveau relais ne pourrait plus se lier. Sur Windows, `supervisor` rattache ses enfants à un **Job Object** configuré en « kill on close » (via le crate `win32job`, un wrapper sûr — pas d'`unsafe` chez nous). Quand le dernier handle du Job se ferme, c'est-à-dire quand le superviseur meurt **même tué de force**, l'OS termine tous les enfants. Pas d'orphelin. Sur Linux et macOS, ce rôle est tenu par le gestionnaire de service (systemd / launchd), qui tue l'arbre de processus.
+A watchdog that dies abruptly can leave behind an orphaned child squatting on the port — on the next launch, the new relay would be unable to bind. On Windows, `supervisor` attaches its children to a **Job Object** configured for "kill on close" (via the `win32job` crate, a safe wrapper — no `unsafe` in our own code). When the Job's last handle closes — meaning the supervisor has died, **even if force-killed** — the OS terminates all its children. No orphans. On Linux and macOS, this role is filled by the service manager (systemd / launchd), which kills the whole process tree.
 
-### Démarrage auto, par OS
+### Auto-start, per OS
 
-`aery service install` enregistre `aery supervise` au démarrage de session :
+`aery service install` registers `aery supervise` to run at session login:
 
-- **Windows** — une valeur (`AeryRelay`) dans la clé `HKCU\…\Run` (sans élévation : on n'écrit que dans SON propre Registre). Subtilité : `aery` est un binaire **console**, donc le lancer directement ouvrirait une fenêtre de terminal à chaque session. La clé pointe donc sur `wscript.exe` (un hôte **sans console**) qui exécute un petit script `~/.aery/launch-hidden.vbs` lançant le relais (`aery supervise`) avec le style de fenêtre 0 (caché). Aucune fenêtre, aucun flash, sans admin.
-- **macOS** — un LaunchAgent (`RunAtLoad` + `KeepAlive` : launchd relance tout seul).
-- **Linux** — un service utilisateur systemd (`Restart=always`).
+- **Windows** — a value (`AeryRelay`) in the `HKCU\…\Run` key (no elevation needed: it only writes to ITS OWN Registry hive). One subtlety: `aery` is a **console** binary, so launching it directly would pop up a terminal window every session. The Run key instead points at `wscript.exe` (a **console-less** host) which runs a small `~/.aery/launch-hidden.vbs` script that launches the relay (`aery supervise`) with window style 0 (hidden). No window, no flash, no admin rights.
+- **macOS** — a LaunchAgent (`RunAtLoad` + `KeepAlive`: launchd restarts it on its own).
+- **Linux** — a systemd user service (`Restart=always`).
 
-Ce qu'un watchdog utilisateur ne couvre **pas** (et qu'un vrai service SYSTEM couvrirait) : tourner avant l'ouverture de session, et survivre si l'on tue le superviseur lui-même. C'est un choix assumé pour rester sans droits admin.
-
----
-
-## 6. Où vit l'invariant « ne jamais bloquer »
-
-C'est une propriété **transversale**, posée à des endroits précis :
-
-- **Le flux client vient directement du flux amont** (via `tee`). La branche « lecture de conso » est isolée : nourrir le lecteur est passif et toute erreur dedans est avalée. Elle **ne peut pas** abîmer ni retarder le morceau renvoyé au client.
-- **`ingest` est *fire-and-forget*.** Le handler ne `await` jamais le résultat de l'envoi sur le chemin de la réponse. File pleine → mesure abandonnée, jamais d'attente.
-- **Si l'amont est injoignable**, le client reçoit l'erreur de l'amont (502), comme s'il avait appelé l'IA en direct. « Fail-open » ici veut dire : **on n'ajoute jamais de panne**, et on n'en masque pas non plus.
-- **`tee` remonte la mesure même au `Drop`** : si le client coupe en plein flux, ce qui a déjà été lu (par exemple les tokens d'entrée vus en début de réponse) n'est pas perdu.
-- **`error.rs`** : à la frontière du handler, toute erreur interne devient une réponse propre ; le serveur continue de tourner.
+What a user-level watchdog does **not** cover (and what a true SYSTEM service would): running before session login, and surviving if the supervisor itself is killed. That's a deliberate trade-off to stay admin-free.
 
 ---
 
-## 7. La décompression transparente
+## 6. Where the "never block" invariant lives
 
-L'amont (ou un CDN devant lui) peut renvoyer une réponse compressée en gzip, brotli ou deflate. Si le lecteur de conso recevait ces octets bruts, il ne verrait que du binaire : la mesure serait silencieusement perdue.
+This is a **cross-cutting** property, enforced at specific points:
 
-La solution tient en deux endroits :
-
-1. Dans `forward`, on **retire l'`accept-encoding` du client** avant de transmettre. reqwest gère alors lui-même la négociation (features `gzip`/`brotli`/`deflate` activées sur le client construit dans `lib.rs`).
-2. reqwest **décompresse la réponse** de façon transparente et retire les en-têtes `content-encoding` / `content-length` correspondants.
-
-Résultat : le lecteur lit toujours du clair, et le client reçoit une réponse cohérente. C'est testé de bout en bout (`tests/passthrough.rs` : un faux amont renvoie du SSE gzippé, le client le reçoit décompressé et la mesure est bien lue).
+- **The client stream comes directly from the upstream stream** (via `tee`). The "usage reading" branch is isolated: feeding the reader is passive, and any error inside it is swallowed. It **cannot** corrupt or delay the chunk sent back to the client.
+- **`ingest` is *fire-and-forget*.** The handler never `await`s the delivery result on the response path. Full queue → measurement dropped, never a wait.
+- **If the upstream is unreachable**, the client gets the upstream's error (502), exactly as if it had called the AI provider directly. "Fail-open" here means: **we never introduce a new failure**, and we never mask one either.
+- **`tee` delivers the measurement even on `Drop`**: if the client disconnects mid-stream, whatever was already read (e.g. input tokens seen early in the response) isn't lost.
+- **`error.rs`**: at the handler's boundary, every internal error becomes a clean response; the server keeps running.
 
 ---
 
-## 8. Les patterns, et pourquoi
+## 7. Transparent decompression
 
-Trois patterns structurent le code. Aucun n'est là pour faire joli : chacun répond à un besoin précis.
+The upstream (or a CDN sitting in front of it) may return a response compressed with gzip, brotli, or deflate. If the usage reader received those raw bytes, it would see nothing but binary — the measurement would be silently lost.
 
-### Strategy + Registry — les fournisseurs
+The fix lives in two places:
 
-Chaque fournisseur implémente le même trait `Provider` (la *strategy*) ; le `Catalog` en tient la liste et choisit le bon pour chaque requête (le *registry*).
+1. In `forward`, the client's **`accept-encoding` is stripped** before forwarding. reqwest then handles negotiation itself (the `gzip`/`brotli`/`deflate` features are enabled on the client built in `lib.rs`).
+2. reqwest **decompresses the response** transparently and strips the corresponding `content-encoding` / `content-length` headers.
+
+The result: the reader always sees plaintext, and the client gets a coherent response. This is tested end-to-end (`tests/passthrough.rs`: a fake upstream returns gzipped SSE, the client receives it decompressed, and the measurement is read correctly).
+
+---
+
+## 8. The patterns, and why
+
+Three patterns shape the code. None of them are there for show — each solves a specific need.
+
+### Strategy + Registry — the providers
+
+Every provider implements the same `Provider` trait (the *strategy*); the `Catalog` holds the list and picks the right one for each request (the *registry*).
 
 ```rust
-/// Reconnaît un fournisseur, son amont, et fabrique son lecteur de conso.
+/// Recognizes a provider, its upstream, and builds its usage reader.
 pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;                 // "anthropic", "openai", "gemini"
     fn matches(&self, host: &str, path: &str) -> bool;
     fn upstream_base(&self) -> &str;              // "https://api.anthropic.com"
-    fn new_parser(&self) -> Box<dyn UsageParser>; // Factory Method (ci-dessous)
-    // upstream_url(path) = base (sans / final) + path : méthode fournie par défaut, commune à tous.
+    fn new_parser(&self) -> Box<dyn UsageParser>; // Factory Method (below)
+    // upstream_url(path) = base (without trailing /) + path: default-provided method, shared by all.
 }
 ```
 
-Le handler ne connaît que le trait. Ajouter Gemini n'a rien changé chez lui.
+The handler only knows about the trait. Adding Gemini changed nothing on its end.
 
-### Factory Method — les lecteurs de conso
+### Factory Method — the usage readers
 
-Un fournisseur ne lit pas les tokens lui-même : il **fabrique** un lecteur neuf par réponse (`new_parser`). C'est nécessaire parce qu'un lecteur a un état (il accumule les morceaux) ; il en faut un par requête, pas un partagé.
+A provider doesn't read tokens itself: it **builds** a fresh reader per response (`new_parser`). This is necessary because a reader carries state (it accumulates chunks); each request needs its own, not a shared one.
 
 ```rust
-/// Lit la consommation dans le flux de réponse (un par format).
+/// Reads token usage from the response stream (one per format).
 pub trait UsageParser: Send {
-    fn feed(&mut self, chunk: &[u8]);     // appelé pour chaque morceau
-    fn usage(&self) -> Option<Usage>;     // la mesure, quand elle est prête
+    fn feed(&mut self, chunk: &[u8]);     // called for each chunk
+    fn usage(&self) -> Option<Usage>;     // the measurement, once ready
 }
 ```
 
-### Producteur-consommateur — l'ingestion
+### Producer-consumer — ingestion
 
-Le handler (producteur) dépose les events dans une **file bornée** ; un worker dédié (consommateur) les livre au serveur. Avantage par rapport à un `spawn` par event : sous charge, la mémoire et le nombre de tâches restent bornés, et une file pleine fait simplement **tomber la mesure** (backpressure, fail-open) au lieu de gonfler indéfiniment.
+The handler (producer) drops events into a **bounded queue**; a dedicated worker (consumer) delivers them to the server. Compared to spawning a task per event, this keeps memory and task count bounded under load, and a full queue simply **drops the measurement** (backpressure, fail-open) instead of growing without limit.
 
 ```rust
-// Producteur (dans le handler, via AppState) :
-ingest.send(event);   // dépose sans bloquer ; file pleine → on abandonne
+// Producer (in the handler, via AppState):
+ingest.send(event);   // drops without blocking; full queue → dropped
 
-// Consommateur (tâche de fond, lancée au démarrage) :
+// Consumer (background task, launched at startup):
 while let Some(event) = rx.recv().await {
-    deliver(&client, &url, &secret, &event).await;  // POST, timeout court, pas de retry
+    deliver(&client, &url, &secret, &event).await;  // POST, short timeout, no retry
 }
 ```
 
-> Pour ajouter un fournisseur, on touche donc **uniquement** : `usage/<x>.rs` (le lecteur), `providers/<x>.rs` (la *strategy*), et une ligne au `Catalog`. Le handler, le serveur, le `tee`, l'`ingest` : inchangés. C'est l'ouvert/fermé en pratique.
+> To add a provider, then, the **only** files touched are: `usage/<x>.rs` (the reader), `providers/<x>.rs` (the *strategy*), and one line in the `Catalog`. The handler, the server, `tee`, `ingest`: unchanged. That's open/closed in practice.
 
 ---
 
-## 9. La sécurité, par défaut
+## 9. Security, by default
 
-Le relais voit passer des clés API en clair (il les relaie vers l'amont) et un secret d'ingestion. Plusieurs garde-fous limitent les dégâts d'une config forgée ou d'un amont hostile :
+The relay sees plaintext API keys pass through (it relays them upstream) and an ingestion secret. Several guardrails limit the damage a forged config or a hostile upstream could do:
 
-- **TLS exigé pour tout secret.** `is_tls_safe` n'accepte que `https://`, ou `http://` vers localhost (`localhost`, `127.0.0.1`, `::1`, toléré en dev/tests). L'amont, l'URL d'ingestion et l'URL de relais (à l'install) sont tous vérifiés ; une URL non sûre est refusée (amont, relais) ou ignorée (ingestion) plutôt qu'utilisée. On ne fait jamais partir une clé en clair vers un hôte distant.
-- **Pas de redirection suivie.** Le client amont est configuré pour ne **jamais** suivre un `3xx`. reqwest ne retire pas `x-api-key` sur un saut cross-host : un `3xx` hostile rejouerait la requête — clé en clair — vers un autre hôte. On relaie la réponse `3xx` telle quelle au client, qui décidera.
-- **Pas de forward à l'aveugle.** Une requête qu'aucun fournisseur ne reconnaît est rejetée (404), pas envoyée vers un amont par défaut.
-- **Le jeton `aery setup` est une entrée non fiable.** On valide l'URL d'ingestion qu'il encode avant de l'écrire (sinon un jeton malveillant ferait POSTer les mesures vers un hôte arbitraire — SSRF). On évite aussi de le faire passer en argument de ligne de commande quand on peut (entrée standard ou `AERY_TOKEN`).
-- **Bornes mémoire.** Corps de requête (8 Mo), buffer de lecteur (16 Mo), réponse renvoyée au client (128 Mo, anti-bombe de décompression). Plus des timeouts (connexion 10 s, lecture inactive 45 s) sur le client amont.
-- **Pas de secret dans les logs.** `telemetry` ne loggue ni corps de requête ni en-tête sensible.
-- **Fichiers de config restreints au propriétaire** (Unix : 0600/0700 ; Windows : ACL héritées du profil).
-- **Réversibilité de l'install.** Tout changement aux outils est noté et défait exactement par `aery uninstall` ; `--dry-run` montre les changements sans rien écrire.
-- **Pas d'`unsafe` dans notre code** (`#![forbid(unsafe_code)]`), y compris pour le Job Object Windows (wrapper sûr).
-
----
-
-## 10. La testabilité (conséquence du découpage)
-
-Le découpage paie surtout au test : chaque brique se vérifie isolément, sans réseau externe ni clé.
-
-- **Lecteurs de conso** (`usage/*`) : testés seuls sur des captures SSE/JSON réelles, y compris le flux **coupé en deux** au milieu d'une ligne, le BOM en tête, et la réponse **sans usage**. Chaque format a ses cas (Chat vs Responses pour OpenAI ; SSE vs tableau JSON vs non-stream pour Gemini ; cache lu dans les `message_delta` pour Anthropic).
-- **catalog** : routage hôte/chemin → fournisseur attendu, et requête inconnue → rejet.
-- **install** : `state` (round-trip de l'enum `Recorded`) + les intégrations Claude Code et Codex, qui vérifient que la config existante est **préservée** et que l'uninstall **restaure exactement** l'état d'avant.
-- **`tee`** : la mesure remonte **même si le client coupe** en plein flux (test de `Drop`).
-- **`supervisor`** : le *backoff* (1 → 30 s, plafonné puis remis à zéro) est testé isolément.
-- **Bout-en-bout** (`tests/passthrough.rs`) : requête → relais (`build_router` + `oneshot`) → faux upstream → mesure livrée au faux serveur d'ingestion. Plus le cas réponse **gzippée** décompressée puis mesurée.
-
-Le tout est rejoué en CI sur Linux, macOS et Windows, avec `cargo fmt`, `cargo clippy` (niveau pedantic, sans warning) et un audit de sécurité des dépendances (RustSec).
+- **TLS required for any secret.** `is_tls_safe` accepts only `https://`, or `http://` to localhost (`localhost`, `127.0.0.1`, `::1`, allowed in dev/tests). The upstream, the ingestion URL, and the relay URL (at install time) are all checked; an unsafe URL is rejected (upstream, relay) or ignored (ingestion) rather than used. A key is never sent in plaintext to a remote host.
+- **No redirects followed.** The upstream client is configured to **never** follow a `3xx`. reqwest doesn't strip `x-api-key` on a cross-host hop: a hostile `3xx` could replay the request — plaintext key included — to a different host. The `3xx` response is relayed as-is to the client, which decides what to do with it.
+- **No blind forwarding.** A request that no provider recognizes is rejected (404), not sent to a default upstream.
+- **The `aery setup` token is treated as untrusted input.** The ingestion URL it encodes is validated before being written (otherwise a malicious token could make measurements POST to an arbitrary host — SSRF). It's also kept out of command-line arguments where possible (standard input or `AERY_TOKEN` instead).
+- **Memory bounds.** Request body (8 MB), reader buffer (16 MB), response streamed to the client (128 MB, anti-decompression-bomb). Plus timeouts (10s connect, 45s idle read) on the upstream client.
+- **No secrets in logs.** `telemetry` never logs a request body or a sensitive header.
+- **Config files restricted to the owner** (Unix: 0600/0700; Windows: ACLs inherited from the profile).
+- **Reversible install.** Every change to a tool is recorded and undone exactly by `aery uninstall`; `--dry-run` shows the changes without writing anything.
+- **No `unsafe` in our own code** (`#![forbid(unsafe_code)]`), including for the Windows Job Object (safe wrapper).
 
 ---
 
-## Pour aller plus loin
+## 10. Testability (a consequence of the module boundaries)
 
-- Tous les réglages (config, variables d'env, format du jeton) : [CONFIGURATION.md](CONFIGURATION.md).
-- Le modèle de sécurité et ce qui part au serveur (l'`UsageEvent`) : [SECURITY.md](SECURITY.md).
-- Les fournisseurs et comment en ajouter un : [PROVIDERS.md](PROVIDERS.md).
-- Lancer le relais, brancher les outils, contribuer : [README.md](../README.md) et [CONTRIBUTING.md](../CONTRIBUTING.md).
+The module boundaries pay off most at test time: each piece can be verified in isolation, with no external network and no keys.
+
+- **Usage readers** (`usage/*`): tested standalone against real SSE/JSON captures, including the stream **split mid-line**, a leading BOM, and a response **with no usage**. Each format has its own cases (Chat vs. Responses for OpenAI; SSE vs. JSON array vs. non-streaming for Gemini; cache read from `message_delta` for Anthropic).
+- **catalog**: host/path routing → expected provider, and unknown request → rejection.
+- **install**: `state` (round-trip of the `Recorded` enum) plus the Claude Code and Codex integrations, which verify that existing config is **preserved** and that uninstall **restores the prior state exactly**.
+- **`tee`**: the measurement gets delivered **even if the client disconnects** mid-stream (a `Drop` test).
+- **`supervisor`**: the *backoff* (1 → 30s, capped then reset) is tested in isolation.
+- **End-to-end** (`tests/passthrough.rs`): request → relay (`build_router` + `oneshot`) → fake upstream → measurement delivered to the fake ingestion server. Plus the **gzipped** response case, decompressed and then measured.
+
+All of this runs in CI on Linux, macOS, and Windows, with `cargo fmt`, `cargo clippy` (pedantic level, no warnings), and a dependency security audit (RustSec).
+
+---
+
+## Further reading
+
+- All settings (config, env variables, token format): [CONFIGURATION.md](CONFIGURATION.md).
+- The security model and what gets sent to the server (the `UsageEvent`): [SECURITY.md](SECURITY.md).
+- The providers and how to add one: [PROVIDERS.md](PROVIDERS.md).
+- Running the relay, wiring up tools, contributing: [README.md](../README.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).

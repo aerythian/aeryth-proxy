@@ -1,8 +1,8 @@
-//! Installation : brancher les outils IA de la machine sur le relais.
+//! Installation: wiring the machine's AI tools up to the relay.
 //!
-//! Même principe que le catalogue de providers (Strategy + Registry) : un adaptateur par outil,
-//! qui sait se détecter, dire s'il est branché, et (dé)brancher de façon réversible. Ajouter un
-//! outil = un fichier + une ligne à `all_tools()`. La réversibilité passe par `state`.
+//! Same principle as the provider catalog (Strategy + Registry): one adapter per tool, each
+//! able to detect itself, report whether it's wired, and wire/unwire itself reversibly. Adding
+//! a tool = one file + one line in `all_tools()`. Reversibility is handled by `state`.
 
 pub mod claude_code;
 pub mod codex;
@@ -13,34 +13,34 @@ use std::path::Path;
 use dialoguer::MultiSelect;
 use serde_json::Value;
 
-/// État de branchement d'un outil.
+/// Wiring state of a tool.
 pub enum Wired {
-    /// Branché sur cette URL.
+    /// Wired to this URL.
     On(String),
-    /// Pas branché.
+    /// Not wired.
     Off,
 }
 
-/// Résumé lisible d'une action (pour l'affichage et le `--dry-run`).
+/// Human-readable summary of an action (for display and `--dry-run`).
 pub struct Change {
     pub summary: String,
 }
 
-/// Un outil IA installable. Chaque adaptateur connaît les détails de SON outil (et de l'OS).
+/// An installable AI tool. Each adapter knows the details of ITS tool (and of the OS).
 pub trait Tool: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
-    /// L'outil est-il présent sur cette machine ?
+    /// Is the tool present on this machine?
     fn detect(&self) -> bool;
-    /// Pointe-t-il déjà sur un relais ?
+    /// Is it already pointed at a relay?
     fn wired(&self) -> Wired;
-    /// Brancher sur `relay_url`. `dry_run` : ne rien écrire, seulement décrire.
+    /// Wire it to `relay_url`. `dry_run`: write nothing, just describe.
     fn install(&self, relay_url: &str, dry_run: bool) -> anyhow::Result<Change>;
-    /// Débrancher et restaurer l'état précédent.
+    /// Unwire it and restore the previous state.
     fn uninstall(&self, dry_run: bool) -> anyhow::Result<Change>;
 }
 
-/// Les outils connus, instanciés pour la machine courante.
+/// The known tools, instantiated for the current machine.
 pub fn all_tools() -> Vec<Box<dyn Tool>> {
     let home = dirs::home_dir().unwrap_or_default();
     vec![
@@ -49,39 +49,39 @@ pub fn all_tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
-/// `aery status` : liste les outils détectés et leur état de branchement.
+/// `aery status`: lists the detected tools and their wiring state.
 pub fn print_status() -> anyhow::Result<()> {
-    println!("Outils IA sur cette machine :\n");
+    println!("AI tools on this machine:\n");
     for t in all_tools() {
         if !t.detect() {
-            println!("  • {:<13} — absent", t.name());
+            println!("  • {:<13} — not found", t.name());
             continue;
         }
         let state = match t.wired() {
-            Wired::On(url) => format!("branché → {url}"),
-            Wired::Off => "détecté, non branché".to_string(),
+            Wired::On(url) => format!("wired → {url}"),
+            Wired::Off => "detected, not wired".to_string(),
         };
         println!("  • {:<13} {state}", t.name());
     }
     Ok(())
 }
 
-/// `aery install` : branche les outils choisis (sélection interactive si aucun `--tool`).
+/// `aery install`: wires the chosen tools (interactive selection if no `--tool`).
 pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::config::is_tls_safe(relay_url),
-        "URL de relais refusée : {relay_url} — attendu http://127.0.0.1:… (loopback) ou https://… (sinon la clé API et les prompts des outils partiraient en clair vers cet hôte)."
+        "Relay URL rejected: {relay_url} — expected http://127.0.0.1:… (loopback) or https://… (otherwise the API key and tool prompts would travel to this host in plaintext)."
     );
     let tools = all_tools();
     let detected: Vec<&dyn Tool> = tools.iter().filter(|t| t.detect()).map(|b| &**b).collect();
     if detected.is_empty() {
-        println!("Aucun outil IA détecté sur cette machine.");
+        println!("No AI tools detected on this machine.");
         return Ok(());
     }
 
     let chosen = choose(&detected, selected)?;
     if chosen.is_empty() {
-        println!("Rien de sélectionné.");
+        println!("Nothing selected.");
         return Ok(());
     }
 
@@ -90,22 +90,22 @@ pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyho
         println!("{}{} : {}", marker(dry_run), t.name(), change.summary);
     }
     if !dry_run {
-        println!("\nTerminé. Lance tes outils normalement — la conso remonte au tableau de bord.");
-        println!("Pour annuler : aery uninstall");
+        println!("\nDone. Launch your tools as usual — usage will show up on the dashboard.");
+        println!("To undo: aery uninstall");
     }
     Ok(())
 }
 
-/// Branche TOUS les outils détectés, sans sélection interactive (pour `aery setup`).
+/// Wires ALL detected tools, without interactive selection (for `aery setup`).
 pub fn wire_all_detected(relay_url: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::config::is_tls_safe(relay_url),
-        "URL de relais refusée : {relay_url} — attendu http://127.0.0.1:… (loopback) ou https://…."
+        "Relay URL rejected: {relay_url} — expected http://127.0.0.1:… (loopback) or https://…."
     );
     let tools = all_tools();
     let detected: Vec<&dyn Tool> = tools.iter().filter(|t| t.detect()).map(|b| &**b).collect();
     if detected.is_empty() {
-        println!("Aucun outil IA détecté — le relais tournera, mais rien n'est branché dessus.");
+        println!("No AI tools detected — the relay will run, but nothing is wired to it.");
         return Ok(());
     }
     for t in detected {
@@ -115,7 +115,7 @@ pub fn wire_all_detected(relay_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `aery uninstall` : débranche les outils choisis (tous les branchés si aucun `--tool`).
+/// `aery uninstall`: unwires the chosen tools (all wired ones if no `--tool`).
 pub fn run_uninstall(selected: &[String], dry_run: bool) -> anyhow::Result<()> {
     let tools = all_tools();
     let wired: Vec<&dyn Tool> = tools
@@ -124,7 +124,7 @@ pub fn run_uninstall(selected: &[String], dry_run: bool) -> anyhow::Result<()> {
         .map(|b| &**b)
         .collect();
     if wired.is_empty() {
-        println!("Aucun outil n'est branché sur le relais.");
+        println!("No tool is wired to the relay.");
         return Ok(());
     }
     let chosen: Vec<&dyn Tool> = if selected.is_empty() {
@@ -142,7 +142,7 @@ pub fn run_uninstall(selected: &[String], dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Choix des outils : `--tool` fournis, sinon cases à cocher interactives.
+/// Tool selection: uses `--tool` values if provided, otherwise interactive checkboxes.
 fn choose<'a>(detected: &[&'a dyn Tool], selected: &[String]) -> anyhow::Result<Vec<&'a dyn Tool>> {
     if !selected.is_empty() {
         return Ok(detected
@@ -153,7 +153,7 @@ fn choose<'a>(detected: &[&'a dyn Tool], selected: &[String]) -> anyhow::Result<
     }
     let labels: Vec<&str> = detected.iter().map(|t| t.name()).collect();
     let picks = MultiSelect::new()
-        .with_prompt("Outils à brancher sur le relais (espace = cocher, entrée = valider)")
+        .with_prompt("Tools to wire to the relay (space = toggle, enter = confirm)")
         .items(&labels)
         .interact()?;
     Ok(picks.into_iter().map(|i| detected[i]).collect())
@@ -167,9 +167,9 @@ fn marker(dry_run: bool) -> &'static str {
     }
 }
 
-// --- helpers partagés par les adaptateurs ---
+// --- helpers shared by the adapters ---
 
-/// Cherche un exécutable dans le PATH (avec les extensions Windows).
+/// Looks for an executable in PATH (including Windows extensions).
 pub(crate) fn which(bin: &str) -> bool {
     let exts: &[&str] = if cfg!(windows) {
         &["", ".exe", ".cmd"]
@@ -185,7 +185,7 @@ pub(crate) fn which(bin: &str) -> bool {
     })
 }
 
-/// Écrit un JSON pretty (en créant les dossiers parents).
+/// Writes pretty-printed JSON (creating parent directories as needed).
 pub(crate) fn write_json(path: &Path, value: &Value) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

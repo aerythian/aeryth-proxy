@@ -1,14 +1,14 @@
-//! Aery — le relais OSS (bibliothèque).
+//! Aery — the OSS relay (library crate).
 //!
-//! Toute la logique vit ici ; le binaire `main.rs` n'est qu'un point d'entrée. Ce découpage
-//! lib/bin est le layout Rust standard : il rend la logique testable de bout en bout (voir
-//! `tests/`) et garde un point d'entrée minimal. Conception : `docs/RELAY_DESIGN.md`.
+//! All the logic lives here; the `main.rs` binary is just an entry point. This lib/bin
+//! split is the standard Rust layout: it makes the logic testable end to end (see
+//! `tests/`) and keeps the entry point minimal. Design: `docs/RELAY_DESIGN.md`.
 
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
-// Allows justifiés (lints de doc/style opinionnés, pas des problèmes de qualité) :
-#![allow(clippy::missing_errors_doc)] // app, pas une lib publique : `# Errors` partout = bruit
-#![allow(clippy::must_use_candidate)] // `#[must_use]` sur chaque getter = bruit ici
+// Justified allows (opinionated doc/style lints, not quality issues):
+#![allow(clippy::missing_errors_doc)] // app, not a public lib: `# Errors` everywhere is just noise
+#![allow(clippy::must_use_candidate)] // `#[must_use]` on every getter would be noise here
 
 pub mod config;
 pub mod error;
@@ -33,8 +33,8 @@ pub use server::{build_router, run};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// État partagé, injecté dans le handler (composition root). Cloné par requête : tout est
-/// derrière `Arc` ou bon marché à cloner (`reqwest::Client` partage son pool).
+/// Shared state, injected into the handler (composition root). Cloned per request: everything
+/// is either behind an `Arc` or cheap to clone (`reqwest::Client` shares its connection pool).
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<config::Config>,
@@ -44,7 +44,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Assemble l'état depuis la config : client HTTP, catalogue de fournisseurs, ingestion.
+    /// Assembles the state from the config: HTTP client, provider catalog, ingest.
     pub fn from_config(config: config::Config) -> Self {
         let config = Arc::new(config);
         let client = http_client();
@@ -59,31 +59,31 @@ impl AppState {
     }
 }
 
-/// Client HTTP amont, configuré pour un service (timeouts, identité, pool) — plutôt que les
-/// défauts nus de `Client::new()`.
+/// Upstream HTTP client, configured for a service (timeouts, identity, pool) — rather than the
+/// bare defaults of `Client::new()`.
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        // Coupe une réponse amont INACTIVE (slowloris : en-têtes envoyés puis plus rien) sans
-        // casser un long SSE qui émet régulièrement. Sans ça, une connexion gelée immobilise une
-        // tâche + un FD indéfiniment.
+        // Cuts an IDLE upstream response (slowloris: headers sent, then nothing) without
+        // breaking a long-lived SSE stream that emits regularly. Without this, a frozen
+        // connection would tie up a task and a file descriptor indefinitely.
         .read_timeout(Duration::from_secs(45))
         .pool_idle_timeout(Duration::from_secs(90))
-        // Borne les connexions sortantes oisives gardées par hôte (anti-amplification/épuisement).
+        // Caps idle outbound connections kept per host (anti-amplification/exhaustion).
         .pool_max_idle_per_host(8)
         .user_agent(concat!("aery-relay/", env!("CARGO_PKG_VERSION")))
-        // Sécurité : ne JAMAIS suivre une redirection nous-mêmes. reqwest ne retire que
-        // Authorization/Cookie sur un saut cross-host, PAS `x-api-key` (l'auth d'Anthropic) :
-        // un 3xx hostile rejouerait la requête — clé API en clair — vers un autre hôte. On
-        // relaie la réponse 3xx telle quelle au client, qui décidera.
+        // Security: NEVER follow a redirect ourselves. reqwest only strips
+        // Authorization/Cookie on a cross-host hop, NOT `x-api-key` (Anthropic's auth
+        // header): a hostile 3xx would replay the request — API key in the clear — to
+        // another host. We relay the 3xx response as-is to the client, which decides.
         .redirect(reqwest::redirect::Policy::none())
-        // Décompression transparente : l'amont (ou un CDN) peut renvoyer du gzip/brotli/deflate.
-        // reqwest décode alors le corps et retire content-encoding/-length — le lecteur de conso
-        // lit toujours du clair, et le client reçoit une réponse cohérente. Sans ça, une réponse
-        // compressée passerait en octets bruts au parser → mesure silencieusement perdue.
+        // Transparent decompression: the upstream (or a CDN) may return gzip/brotli/deflate.
+        // reqwest then decodes the body and strips content-encoding/-length — the usage
+        // reader always sees plaintext, and the client gets a consistent response. Without
+        // this, a compressed response would reach the parser as raw bytes → usage silently lost.
         .gzip(true)
         .brotli(true)
         .deflate(true)
         .build()
-        .expect("construction du client HTTP")
+        .expect("failed to build the HTTP client")
 }

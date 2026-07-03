@@ -1,28 +1,28 @@
-//! Les erreurs du relais. Invariant : on ne plante jamais le serveur (fail-open).
-//! Une erreur interne devient une réponse propre ; le serveur, lui, continue de tourner.
+//! Relay error types. Invariant: the server never crashes (fail-open).
+//! An internal error is turned into a clean response; the server itself keeps running.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 #[derive(thiserror::Error, Debug)]
 pub enum RelayError {
-    #[error("amont injoignable : {0}")]
+    #[error("upstream unreachable: {0}")]
     Upstream(#[from] reqwest::Error),
-    #[error("corps de requête illisible : {0}")]
+    #[error("unreadable request body: {0}")]
     Body(#[from] axum::Error),
-    #[error("requête non routable (aucun fournisseur connu) : {0}")]
+    #[error("request could not be routed (no known provider): {0}")]
     Unroutable(String),
 }
 
 impl IntoResponse for RelayError {
     fn into_response(self) -> Response {
-        tracing::warn!("erreur relais : {self}");
-        // Amont injoignable / corps illisible = 502 ; requête non reconnue = 404 (on n'a pas
-        // d'amont à qui parler, on ne forwarde donc rien).
+        tracing::warn!("relay error: {self}");
+        // Unreachable upstream / unreadable body = 502; unrecognized request = 404 (there's no
+        // upstream to talk to, so nothing gets forwarded).
         let status = match &self {
             RelayError::Unroutable(_) => StatusCode::NOT_FOUND,
             RelayError::Upstream(_) | RelayError::Body(_) => StatusCode::BAD_GATEWAY,
         };
-        (status, format!("relais : {self}")).into_response()
+        (status, format!("relay: {self}")).into_response()
     }
 }

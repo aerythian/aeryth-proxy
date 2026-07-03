@@ -1,20 +1,20 @@
-# Contribuer à aery-proxy
+# Contributing to aery-proxy
 
-Merci de vouloir aider. Ce relais est petit, lisible et exigeant sur la qualité : un module = une responsabilité, zéro `unsafe`, et une règle non négociable — **ne jamais bloquer le trafic** de l'utilisateur. Ce document explique comment monter le projet, le standard qu'on tient, et comment proposer un changement.
+Thanks for wanting to help. This relay is small, readable, and held to a high bar: one module = one responsibility, zero `unsafe`, and one non-negotiable rule — **never block the user's traffic**. This document covers how to set up the project, the standard we hold code to, and how to propose a change.
 
-> Pour comprendre l'architecture avant de coder, lis [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Le découpage des modules y est expliqué brique par brique.
-
----
-
-## Pré-requis
-
-Une seule chose : **Rust** (édition 2021). Installe-le avec [rustup](https://rustup.rs) — ça pose `cargo`, `rustfmt` et `clippy`, qui suffisent pour tout ce qui suit.
-
-La CI tourne sur la toolchain `stable`. Reste dessus : pas besoin de nightly.
+> To understand the architecture before diving into code, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). It walks through the module breakdown piece by piece.
 
 ---
 
-## Monter le projet
+## Prerequisites
+
+Just one thing: **Rust** (2021 edition). Install it with [rustup](https://rustup.rs) — it sets up `cargo`, `rustfmt`, and `clippy`, which is all you need for everything below.
+
+CI runs on the `stable` toolchain. Stick with it: nightly isn't needed.
+
+---
+
+## Setting up the project
 
 ```bash
 git clone https://github.com/aerythian/aery-proxy
@@ -22,177 +22,177 @@ cd aery-proxy
 cargo build          # compile le binaire `aery` (target/debug/aery)
 ```
 
-Le paquet s'appelle `aery-proxy` mais le binaire s'appelle **`aery`** — c'est la commande qu'on tape partout dans la doc. Pour le lancer en dev :
+The package is called `aery-proxy` but the binary is called **`aery`** — that's the command used everywhere in the docs. To run it in dev:
 
 ```bash
-cargo run -- run            # lance le relais (écoute sur 127.0.0.1:8080)
-cargo run -- status         # liste les outils IA détectés
+cargo run -- run            # starts the relay (listens on 127.0.0.1:8080)
+cargo run -- status         # lists detected AI tools
 ```
 
-(Le `--` sépare les arguments de `cargo` de ceux d'`aery`.)
+(The `--` separates `cargo`'s arguments from `aery`'s.)
 
 ---
 
-## Les commandes de dev
+## Dev commands
 
-Quatre commandes à passer en local. Elles couvrent les **mêmes vérifications que la CI** — `cargo build` n'y est pas une étape à part, mais compiler avant de pousser évite les surprises. **Lance-les toutes avant d'ouvrir une PR.**
+Four commands to run locally. They cover the **same checks as CI** — `cargo build` isn't a separate CI step, but building before you push saves you surprises. **Run all of them before opening a PR.**
 
 ```bash
-cargo build                                    # compile
-cargo test                                     # tests unitaires + intégration
-cargo clippy --all-targets -- -D warnings      # lints : le moindre warning échoue
-cargo fmt                                       # formate le code
+cargo build                                    # build
+cargo test                                     # unit + integration tests
+cargo clippy --all-targets -- -D warnings      # lints: any warning fails the build
+cargo fmt                                       # format the code
 ```
 
-Attention : la CI ne lance pas exactement ces formes-là. Elle vérifie le format avec `cargo fmt --all -- --check` (qui refuse si le format n'est pas appliqué, sans rien réécrire) et les tests avec `cargo test --all-targets`. Détail :
+Note: CI doesn't run these exact forms. It checks formatting with `cargo fmt --all -- --check` (which fails if formatting hasn't been applied, without rewriting anything) and runs tests with `cargo test --all-targets`. Details:
 
-| Commande locale | Ce qu'elle vérifie | Forme rejouée par la CI |
+| Local command | What it checks | Form CI replays |
 |---|---|---|
-| `cargo test` | Tous les tests passent (voir [Ajouter des tests](#ajouter-des-tests)). | `cargo test --all-targets` |
-| `cargo clippy --all-targets -- -D warnings` | Aucun warning clippy, **y compris dans les tests** (`--all-targets`). Un warning = un échec. | identique |
-| `cargo fmt` | Formate selon le style par défaut de `rustfmt`. | `cargo fmt --all -- --check` (vérifie sans réécrire ; échoue si le format n'est pas appliqué). |
+| `cargo test` | All tests pass (see [Adding tests](#adding-tests)). | `cargo test --all-targets` |
+| `cargo clippy --all-targets -- -D warnings` | No clippy warnings, **including in tests** (`--all-targets`). One warning = one failure. | same |
+| `cargo fmt` | Formats according to `rustfmt`'s default style. | `cargo fmt --all -- --check` (checks without rewriting; fails if formatting hasn't been applied). |
 
-> Le projet n'a **pas** de `rustfmt.toml` ni de `clippy.toml` : on suit les réglages par défaut. Le niveau d'exigence clippy vient des attributs en tête de `src/lib.rs` (voir ci-dessous), pas d'un fichier de config.
-
----
-
-## Le standard de qualité
-
-Ces règles ne sont pas négociables. Elles sont posées en tête de [`src/lib.rs`](src/lib.rs) et tiennent automatiquement pour tout le code :
-
-```rust
-#![forbid(unsafe_code)]   // aucun bloc `unsafe` dans notre crate, jamais
-#![warn(clippy::pedantic)] // clippy en mode exigeant
-```
-
-Concrètement :
-
-- **Zéro `unsafe`.** `#![forbid(unsafe_code)]` fait échouer la compilation au moindre bloc `unsafe`. Si tu as besoin d'une primitive système qui en demande (ex. le Job Object sous Windows), passe par un crate qui l'encapsule proprement (`win32job`), pas par de l'`unsafe` chez nous.
-- **Clippy `pedantic`, sans warning.** Le code part propre sous `cargo clippy --all-targets -- -D warnings`.
-- **Tous les tests passent**, sur les trois OS (la CI s'en charge, voir [La CI](#la-ci)).
-
-### Les `allow` justifiés
-
-`pedantic` est volontairement tatillon. Deux de ses lints sont désactivés globalement dans `lib.rs`, avec leur raison en commentaire :
-
-```rust
-#![allow(clippy::missing_errors_doc)] // app, pas une lib publique : `# Errors` partout = bruit
-#![allow(clippy::must_use_candidate)] // `#[must_use]` sur chaque getter = bruit ici
-```
-
-Règle pour les `allow` : on **n'éteint pas** un lint pour se simplifier la vie. Si un cas précis le justifie vraiment, mets l'`allow` **au plus près** (sur la fonction ou le bloc concerné), pas en tête de fichier, et **explique pourquoi** en commentaire. Un `allow` sans justification sera refusé en revue.
+> The project has **no** `rustfmt.toml` or `clippy.toml`: we stick with the defaults. Clippy's strictness comes from the attributes at the top of `src/lib.rs` (see below), not a config file.
 
 ---
 
-## Le style de code
+## Quality standard
 
-Le code suit quelques principes simples. Le mieux pour les saisir, c'est de lire un module existant : [`src/usage/anthropic.rs`](src/usage/anthropic.rs) (un lecteur de tokens, bien commenté) ou [`src/ingest.rs`](src/ingest.rs) (l'envoi au serveur, fail-open).
-
-### Une responsabilité par module (SRP)
-
-Chaque fichier a **une seule raison de changer**. Un lecteur de tokens change si le format d'un fournisseur change ; `forward` change si l'appel amont change ; etc. Avant d'ajouter du code dans un module, demande-toi : « est-ce vraiment SA responsabilité ? ». Si la réponse traîne, c'est que le code va ailleurs (souvent dans un module qui manque).
-
-Le test décisif : le `handler` ([`src/server/handler.rs`](src/server/handler.rs)) ne fait que **coordonner** les autres briques. Il ne parse rien, ne route rien, ne calcule rien. Si tu te retrouves à ajouter de la logique métier dans le handler, c'est le signal qu'elle manque dans une brique dédiée.
-
-### Les commentaires disent le POURQUOI, pas le QUOI
-
-On écrit les commentaires **en français**, et ils expliquent **pourquoi** le code est comme ça, pas ce qu'il fait (ça, le code le dit déjà). Exemple tiré de [`src/lib.rs`](src/lib.rs) :
+These rules are non-negotiable. They're set at the top of [`src/lib.rs`](src/lib.rs) and apply automatically to all code:
 
 ```rust
-// Sécurité : ne JAMAIS suivre une redirection nous-mêmes. reqwest ne retire que
-// Authorization/Cookie sur un saut cross-host, PAS `x-api-key` (l'auth d'Anthropic) :
-// un 3xx hostile rejouerait la requête — clé API en clair — vers un autre hôte.
+#![forbid(unsafe_code)]   // no `unsafe` block in our crate, ever
+#![warn(clippy::pedantic)] // clippy in strict mode
+```
+
+Concretely:
+
+- **Zero `unsafe`.** `#![forbid(unsafe_code)]` fails the build on any `unsafe` block. If you need a system primitive that requires one (e.g. the Job Object on Windows), go through a crate that wraps it properly (`win32job`), not `unsafe` in our own code.
+- **Clippy `pedantic`, no warnings.** Code ships clean under `cargo clippy --all-targets -- -D warnings`.
+- **All tests pass**, on all three OSes (CI handles this, see [CI](#ci)).
+
+### Justified `allow`s
+
+`pedantic` is deliberately picky. Two of its lints are disabled globally in `lib.rs`, each with its reasoning in a comment:
+
+```rust
+#![allow(clippy::missing_errors_doc)] // app, not a public lib: `# Errors` everywhere = noise
+#![allow(clippy::must_use_candidate)] // `#[must_use]` on every getter = noise here
+```
+
+Rule for `allow`s: we **don't** switch off a lint just to make life easier. If a specific case genuinely warrants it, put the `allow` **as close as possible** to the code it applies to (on the function or block in question), not at the top of the file, and **explain why** in a comment. An unjustified `allow` will be rejected in review.
+
+---
+
+## Code style
+
+The code follows a few simple principles. The best way to internalize them is to read an existing module: [`src/usage/anthropic.rs`](src/usage/anthropic.rs) (a token reader, well commented) or [`src/ingest.rs`](src/ingest.rs) (sending to the server, fail-open).
+
+### One responsibility per module (SRP)
+
+Every file has **a single reason to change**. A token reader changes if a provider's format changes; `forward` changes if the upstream call changes; and so on. Before adding code to a module, ask yourself: "is this really ITS responsibility?" If the answer isn't obvious, the code probably belongs elsewhere (often in a module that doesn't exist yet).
+
+The litmus test: the `handler` ([`src/server/handler.rs`](src/server/handler.rs)) only **coordinates** the other pieces. It doesn't parse anything, route anything, or compute anything. If you find yourself adding business logic to the handler, that's a signal it's missing from a dedicated module.
+
+### Comments explain WHY, not WHAT
+
+Comments are written **in French**, and they explain **why** the code is the way it is, not what it does (the code already says that). Example from [`src/lib.rs`](src/lib.rs):
+
+```rust
+// Security: NEVER follow a redirect ourselves. reqwest only strips
+// Authorization/Cookie on a cross-host hop, NOT `x-api-key` (Anthropic's auth):
+// a hostile 3xx would replay the request — API key in cleartext — to another host.
 .redirect(reqwest::redirect::Policy::none())
 ```
 
-Un commentaire qui paraphrase la ligne suivante (`// incrémente le compteur`) n'apporte rien et sera retiré en revue. Un commentaire qui explique un piège, une contrainte de sécurité ou un choix non évident a toute sa place.
+A comment that paraphrases the next line (`// increment the counter`) adds nothing and will be removed in review. A comment that explains a gotcha, a security constraint, or a non-obvious choice absolutely belongs.
 
-### Pas de `unwrap` / `expect` / `panic!` sur le chemin chaud
+### No `unwrap` / `expect` / `panic!` on the hot path
 
-Le **chemin chaud**, c'est tout ce qui traite une requête de l'utilisateur : `handler`, `forward`, `tee`, les lecteurs `usage/*`, `ingest`. Là, **on ne panique jamais.** Une réponse malformée, un token manquant, un amont qui coupe : ça se gère, ça ne fait pas tomber le relais. On utilise les outils qui dégradent proprement :
+The **hot path** is everything that handles a user request: `handler`, `forward`, `tee`, the `usage/*` readers, `ingest`. There, **we never panic.** A malformed response, a missing token, an upstream that drops the connection: these get handled, they don't bring the relay down. We use tools that degrade gracefully:
 
 ```rust
-let text = std::str::from_utf8(&line).unwrap_or("").trim();   // octets invalides → ligne ignorée
-let json: Value = serde_json::from_slice(bytes).ok()?;        // JSON cassé → pas de mesure, on continue
+let text = std::str::from_utf8(&line).unwrap_or("").trim();   // invalid bytes → line skipped
+let json: Value = serde_json::from_slice(bytes).ok()?;        // broken JSON → no measurement, keep going
 let Some(paths) = std::env::var_os("PATH") else { return false; };
 ```
 
-`unwrap` / `expect` restent acceptables à **deux** endroits seulement :
+`unwrap` / `expect` remain acceptable in **two** places only:
 
-1. **Au démarrage**, là où échouer tôt est le bon comportement (le relais ne peut pas tourner sans). Ex. dans `lib.rs` : `.build().expect("construction du client HTTP")`.
-2. **Dans les tests**, où un `unwrap` qui panique = un test qui échoue, ce qui est exactement ce qu'on veut.
+1. **At startup**, where failing early is the right behavior (the relay can't run without it). E.g. in `lib.rs`: `.build().expect("construction du client HTTP")`.
+2. **In tests**, where a panicking `unwrap` = a failing test, which is exactly what we want.
 
-### Fail-open : ne jamais ajouter de panne
+### Fail-open: never add an outage
 
-C'est l'invariant du projet. Toute erreur dans la mesure ou l'envoi au serveur est **avalée et loggée**, jamais propagée au client. Si l'amont est injoignable, le client reçoit l'erreur de l'amont — comme s'il avait appelé l'IA en direct. On n'ajoute jamais de panne, on n'en masque pas non plus.
+This is the project's core invariant. Any error in measurement or in sending to the server is **swallowed and logged**, never propagated to the client. If upstream is unreachable, the client gets upstream's own error — as if it had called the AI provider directly. We never add an outage, and we never hide one either.
 
-Concrètement, ça se traduit par : `ingest` est fire-and-forget (le handler n'attend jamais son résultat), une file d'ingestion pleine fait simplement tomber la mesure, et le flux renvoyé au client est construit directement depuis l'amont — la branche « lecture des tokens » est isolée et ne peut pas l'abîmer. Voir [`src/error.rs`](src/error.rs), [`src/ingest.rs`](src/ingest.rs) et [`src/tee.rs`](src/tee.rs).
+Concretely, this means: `ingest` is fire-and-forget (the handler never waits on its result), a full ingestion queue simply drops the measurement, and the stream returned to the client is built directly from upstream — the "token reading" branch is isolated and can't corrupt it. See [`src/error.rs`](src/error.rs), [`src/ingest.rs`](src/ingest.rs), and [`src/tee.rs`](src/tee.rs).
 
-### Vie privée : jamais le contenu des prompts
+### Privacy: never the prompt content
 
-Le relais mesure des **métadonnées** (tokens, modèle, fournisseur) — **jamais** le contenu des requêtes. Les logs masquent les secrets (clés API, `Authorization`). Aucun code ne doit logger un corps de requête. Si ton changement touche aux logs, garde ça en tête.
-
----
-
-## Ajouter des tests
-
-Deux endroits, selon ce que tu testes :
-
-- **Tests unitaires : à côté du code**, dans un `#[cfg(test)] mod tests` en bas du fichier. C'est le cas le plus courant. Regarde la fin de [`src/usage/anthropic.rs`](src/usage/anthropic.rs) : flux SSE complet, flux **coupé en deux** entre deux morceaux, réponse **sans usage**, JSON avec BOM… Un lecteur de tokens se teste seul, sans réseau, sur des captures réelles. Le test de coupure côté client (`la_mesure_remonte_meme_si_le_client_coupe`) vit, lui, en bas de [`src/tee.rs`](src/tee.rs).
-- **Tests d'intégration : dans `tests/`**, un fichier par scénario de bout en bout. [`tests/passthrough.rs`](tests/passthrough.rs) fait passer une requête à travers tout le relais (faux amont + faux serveur d'ingestion, via `build_router` et `Router::oneshot`) et vérifie que la réponse passe intacte au client et que la mesure remonte — y compris quand l'amont compresse en gzip. [`tests/install.rs`](tests/install.rs) vérifie qu'un branchement (Claude Code) préserve la config existante et que le débranchement **restaure exactement** l'état d'avant.
-
-Quelques attentes :
-
-- **Teste les cas tordus, pas que le cas heureux.** Flux coupé au mauvais endroit, réponse vide, entrée malformée, client qui déconnecte en plein milieu : ce sont eux qui attrapent les vrais bugs (un test de réversibilité de branchement en a déjà attrapé un).
-- **Pas de réseau externe ni de clé.** Les tests montent de faux serveurs sur `127.0.0.1:0` (port éphémère). Voir les helpers `spawn_*` dans `tests/passthrough.rs`.
-- **Si tu corriges un bug, ajoute le test qui l'aurait attrapé.** Si tu ajoutes une fonctionnalité, ajoute les tests qui la couvrent.
-- Les noms de tests en français sont les bienvenus (`la_mesure_remonte_meme_si_le_client_coupe`), à l'image de l'existant.
+The relay measures **metadata** (tokens, model, provider) — **never** request content. Logs mask secrets (API keys, `Authorization`). No code should ever log a request body. Keep this in mind if your change touches logging.
 
 ---
 
-## La CI
+## Adding tests
 
-À chaque push sur `main` et à chaque pull request, [`.github/workflows/ci.yml`](.github/workflows/ci.yml) rejoue tout. Si la CI est rouge, la PR ne passe pas — fais-la verte en local avant.
+Two places, depending on what you're testing:
 
-**Job `check`** — sur une matrice des **trois OS** (`ubuntu-latest`, `macos-latest`, `windows-latest`) :
+- **Unit tests: next to the code**, in a `#[cfg(test)] mod tests` at the bottom of the file. This is the most common case. Look at the end of [`src/usage/anthropic.rs`](src/usage/anthropic.rs): a full SSE stream, a stream **split in two** between chunks, a response **without usage**, JSON with a BOM… A token reader is tested in isolation, no network, against real captures. The client-disconnect test (`la_mesure_remonte_meme_si_le_client_coupe`) lives at the bottom of [`src/tee.rs`](src/tee.rs).
+- **Integration tests: in `tests/`**, one file per end-to-end scenario. [`tests/passthrough.rs`](tests/passthrough.rs) sends a request through the entire relay (fake upstream + fake ingestion server, via `build_router` and `Router::oneshot`) and checks that the response reaches the client intact and that the measurement gets through — including when upstream gzip-compresses its response. [`tests/install.rs`](tests/install.rs) checks that hooking in (Claude Code) preserves the existing config, and that unhooking **restores the prior state exactly**.
+
+A few expectations:
+
+- **Test the messy cases, not just the happy path.** A stream cut at the wrong spot, an empty response, malformed input, a client disconnecting mid-request: these are what catch the real bugs (a hook-reversibility test already caught one).
+- **No external network, no API key.** Tests spin up fake servers on `127.0.0.1:0` (ephemeral port). See the `spawn_*` helpers in `tests/passthrough.rs`.
+- **If you fix a bug, add the test that would have caught it.** If you add a feature, add the tests that cover it.
+- French test names are welcome (`la_mesure_remonte_meme_si_le_client_coupe`), matching the existing convention.
+
+---
+
+## CI
+
+On every push to `main` and every pull request, [`.github/workflows/ci.yml`](.github/workflows/ci.yml) replays everything. If CI is red, the PR doesn't pass — get it green locally first.
+
+**`check` job** — on a matrix of **all three OSes** (`ubuntu-latest`, `macos-latest`, `windows-latest`):
 
 ```bash
-cargo fmt --all -- --check          # le format est-il appliqué ?
+cargo fmt --all -- --check          # is formatting applied?
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-Pourquoi les trois OS : le relais a du code spécifique par plateforme (le superviseur Windows et son Job Object, les services systemd/launchd/`HKCU…\Run`, la résolution du PATH). Un changement qui passe sur Linux peut casser ailleurs — la matrice l'attrape.
+Why all three OSes: the relay has platform-specific code (the Windows supervisor and its Job Object, the systemd/launchd/`HKCU…\Run` services, PATH resolution). A change that passes on Linux can break elsewhere — the matrix catches that.
 
-**Job `audit`** — un scan de sécurité des dépendances ([`rustsec/audit-check`](https://github.com/rustsec/audit-check)). Il tourne à chaque PR **et** une fois par semaine (lundi matin), même sans nouveau commit, pour capter les nouvelles advisories sur des dépendances qu'on n'a pas touchées.
-
----
-
-## Proposer un changement
-
-Le flux habituel :
-
-1. **Discute d'abord pour un changement non trivial.** Ouvre une issue (ou commente la tienne) avant de te lancer sur une grosse fonctionnalité — autant s'accorder sur l'approche avant d'écrire le code.
-2. **Branche** depuis `main` (`git switch -c mon-changement`).
-3. **Code**, en respectant le [style](#le-style-de-code) et le [standard de qualité](#le-standard-de-qualité). Un module = une responsabilité ; les commentaires disent le pourquoi.
-4. **Ajoute les tests** qui couvrent ton changement (voir [Ajouter des tests](#ajouter-des-tests)).
-5. **Passe les quatre commandes en vert** localement : `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
-6. **Ouvre la PR.** Décris ce que tu changes et **pourquoi**. Garde la PR ciblée : une intention par PR, c'est plus simple à relire et à fusionner.
-
-### Cas particulier : ajouter un fournisseur d'IA
-
-C'est la couture principale du projet, pensée pour être simple (principe ouvert/fermé : on **ajoute**, on ne modifie pas). Prends un fournisseur existant comme modèle — par exemple OpenAI : [`src/providers/openai.rs`](src/providers/openai.rs) + [`src/usage/openai.rs`](src/usage/openai.rs). En pratique :
-
-1. **Le lecteur de tokens** : crée `src/usage/<x>.rs` qui implémente le trait `UsageParser` (`feed` avale les morceaux, `usage` rend la mesure quand elle est prête). Déclare le module dans [`src/usage/mod.rs`](src/usage/mod.rs).
-2. **Le fournisseur** : crée `src/providers/<x>.rs` qui implémente le trait `Provider` (`matches` reconnaît ses requêtes par hôte/chemin, `upstream_base` donne son amont, `new_parser` fabrique son lecteur, `id` l'identifie). Déclare le module dans [`src/providers/mod.rs`](src/providers/mod.rs).
-3. **Le catalogue** : ajoute **une ligne** dans `Catalog::from_config` ([`src/providers/catalog.rs`](src/providers/catalog.rs)).
-
-Le `handler`, le `server`, le `tee`, l'`ingest` : **inchangés**. Et tu ajoutes les tests du lecteur (sur des captures SSE/JSON réelles) et du routage, comme pour les fournisseurs déjà là.
+**`audit` job** — a dependency security scan ([`rustsec/audit-check`](https://github.com/rustsec/audit-check)). It runs on every PR **and** once a week (Monday morning), even without a new commit, to catch new advisories on dependencies we haven't touched.
 
 ---
 
-## Licence
+## Proposing a change
 
-En contribuant, tu acceptes que ton code soit distribué sous la double licence du projet : **MIT OU Apache-2.0** (voir [LICENSE-MIT](LICENSE-MIT) et [LICENSE-APACHE](LICENSE-APACHE)).
+The usual flow:
 
-Merci, et bon code.
+1. **Discuss non-trivial changes first.** Open an issue (or comment on yours) before diving into a big feature — better to agree on the approach before writing code.
+2. **Branch** off `main` (`git switch -c my-change`).
+3. **Write the code**, following the [style](#code-style) and [quality standard](#quality-standard). One module = one responsibility; comments explain the why.
+4. **Add tests** covering your change (see [Adding tests](#adding-tests)).
+5. **Get all four commands green** locally: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
+6. **Open the PR.** Describe what you're changing and **why**. Keep the PR focused: one intent per PR is easier to review and merge.
+
+### Special case: adding an AI provider
+
+This is the project's main extension point, designed to be simple (open/closed principle: you **add**, you don't modify). Use an existing provider as a template — for example OpenAI: [`src/providers/openai.rs`](src/providers/openai.rs) + [`src/usage/openai.rs`](src/usage/openai.rs). In practice:
+
+1. **The token reader**: create `src/usage/<x>.rs` implementing the `UsageParser` trait (`feed` consumes chunks, `usage` returns the measurement once it's ready). Declare the module in [`src/usage/mod.rs`](src/usage/mod.rs).
+2. **The provider**: create `src/providers/<x>.rs` implementing the `Provider` trait (`matches` recognizes its requests by host/path, `upstream_base` gives its upstream, `new_parser` builds its reader, `id` identifies it). Declare the module in [`src/providers/mod.rs`](src/providers/mod.rs).
+3. **The catalog**: add **one line** to `Catalog::from_config` ([`src/providers/catalog.rs`](src/providers/catalog.rs)).
+
+The `handler`, `server`, `tee`, and `ingest`: **unchanged**. And you add tests for the reader (against real SSE/JSON captures) and for routing, just like the providers already there.
+
+---
+
+## License
+
+By contributing, you agree that your code will be distributed under the project's dual license: **MIT OR Apache-2.0** (see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
+
+Thanks, and happy coding.

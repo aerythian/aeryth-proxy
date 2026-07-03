@@ -1,23 +1,24 @@
-//! Lecteur du format `OpenAI`. Couvre les deux API qui exposent la conso de tokens —
-//! Chat Completions (`/v1/chat/completions`) et Responses (`/v1/responses`) — aussi bien
-//! en flux (SSE) qu'en non-stream (JSON), sans jamais bloquer le client.
+//! Parser for the `OpenAI` format. Covers both APIs that expose token usage —
+//! Chat Completions (`/v1/chat/completions`) and Responses (`/v1/responses`) — in both
+//! streaming (SSE) and non-streaming (JSON) modes, without ever blocking the client.
 //!
-//! Les deux API portent les mêmes notions sous des noms différents :
-//! - Chat Completions : `prompt_tokens` / `completion_tokens`,
-//!   cache dans `prompt_tokens_details.cached_tokens`.
-//! - Responses : `input_tokens` / `output_tokens`,
-//!   cache dans `input_tokens_details.cached_tokens`.
+//! Both APIs express the same concepts under different names:
+//! - Chat Completions: `prompt_tokens` / `completion_tokens`,
+//!   cache under `prompt_tokens_details.cached_tokens`.
+//! - Responses: `input_tokens` / `output_tokens`,
+//!   cache under `input_tokens_details.cached_tokens`.
 //!
-//! Un même lecteur sert l'une OU l'autre (selon la route appelée) : on lit donc les deux
-//! jeux de noms et on normalise vers la struct [`Usage`]. À noter : `cached_tokens` est
-//! **déjà compté** dans l'entrée (`prompt_tokens`/`input_tokens`) — on ne l'additionne pas.
+//! A single parser instance serves either one (depending on the route called): we read
+//! both sets of field names and normalize into the [`Usage`] struct. Note that
+//! `cached_tokens` is **already counted** in the input total (`prompt_tokens`/`input_tokens`)
+//! — we don't add it on top.
 
 use super::{Usage, UsageParser};
 use serde_json::Value;
 
-/// Plafond du buffer de lecture (garde-fou mémoire ; le bloc `usage` utile est minuscule).
+/// Cap on the read buffer (memory safeguard; the actual `usage` block is tiny).
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
-/// BOM UTF-8 — à ignorer en tête de flux pour ne pas fausser la détection de format.
+/// UTF-8 BOM — skipped at the start of the stream so it doesn't throw off format detection.
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 #[derive(Default, PartialEq)]
@@ -30,7 +31,7 @@ enum Mode {
 
 #[derive(Default)]
 pub struct OpenAiParser {
-    /// Octets en attente : recolle les lignes SSE coupées entre deux morceaux.
+    /// Pending bytes: reassembles SSE lines split across chunk boundaries.
     buffer: Vec<u8>,
     mode: Mode,
     model: Option<String>,
@@ -40,12 +41,12 @@ pub struct OpenAiParser {
 }
 
 impl OpenAiParser {
-    /// On reconnaît le format au 1er octet utile : `{` = JSON non-stream, sinon = SSE.
+    /// The format is identified from the first meaningful byte: `{` = non-stream JSON, else SSE.
     fn detect_mode(&mut self) {
         if self.mode != Mode::Unknown {
             return;
         }
-        // Ignorer un éventuel BOM UTF-8 en tête (sinon un JSON serait classé SSE à tort).
+        // Skip a possible leading UTF-8 BOM (otherwise JSON would be misclassified as SSE).
         let bytes: &[u8] = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
         for &b in bytes {
             match b {
@@ -62,14 +63,14 @@ impl OpenAiParser {
         }
     }
 
-    /// SSE : traiter les lignes complètes, garder le reliquat partiel dans le buffer.
+    /// SSE: process complete lines, keeping any partial trailing line in the buffer.
     fn process_sse_lines(&mut self) {
         while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buffer.drain(..=pos).collect();
             let text = std::str::from_utf8(&line).unwrap_or("").trim();
             if let Some(rest) = text.strip_prefix("data:") {
                 let rest = rest.trim();
-                // Sentinel de fin (Chat Completions) : à ignorer, ce n'est pas du JSON.
+                // End-of-stream sentinel (Chat Completions): skip it, it isn't JSON.
                 if rest.is_empty() || rest == "[DONE]" {
                     continue;
                 }
@@ -80,28 +81,28 @@ impl OpenAiParser {
         }
     }
 
-    /// Applique un évènement SSE, quelle que soit l'API.
+    /// Applies an SSE event, regardless of which API produced it.
     ///
-    /// - Chat Completions : chaque chunk de contenu porte `usage: null` ; le bloc n'apparaît
-    ///   que sur un chunk final supplémentaire (`choices` vide), et uniquement si le client a
-    ///   demandé `stream_options.include_usage = true`.
-    /// - Responses : on ne lit la conso que sur l'évènement terminal `response.completed`
-    ///   (et ses variantes `response.failed` / `response.incomplete`), à `response.usage` ;
-    ///   on n'additionne **jamais** les deltas.
+    /// - Chat Completions: every content chunk carries `usage: null`; the usage block only
+    ///   appears on an extra final chunk (empty `choices`), and only if the client requested
+    ///   `stream_options.include_usage = true`.
+    /// - Responses: usage is only read from the terminal `response.completed` event
+    ///   (and its `response.failed` / `response.incomplete` variants), under `response.usage`;
+    ///   deltas are **never** summed.
     ///
-    /// Dans les deux cas on saute les évènements sans bloc `usage` exploitable.
+    /// In both cases, events without a usable `usage` block are skipped.
     fn apply_sse_event(&mut self, json: &Value) {
-        // Responses : la conso vit sous `response`, sur l'évènement terminal typé.
+        // Responses: usage lives under `response`, on the typed terminal event.
         if let Some(resp) = json.get("response") {
             self.apply_payload(resp);
             return;
         }
-        // Chat Completions : le bloc `usage` est au niveau du chunk (null sur les autres).
+        // Chat Completions: the `usage` block sits at the chunk's top level (null elsewhere).
         self.apply_payload(json);
     }
 
-    /// Lit modèle + conso depuis un objet (chunk Chat, `response` Responses, ou JSON non-stream).
-    /// Tolère les deux jeux de noms et n'écrase une valeur connue que par une autre non-nulle.
+    /// Reads model + usage from an object (a Chat chunk, a Responses `response`, or non-stream JSON).
+    /// Accepts either field naming convention and only overwrites a known value with a non-null one.
     fn apply_payload(&mut self, obj: &Value) {
         if let Some(m) = obj.get("model").and_then(Value::as_str) {
             self.model = Some(m.to_string());
@@ -109,11 +110,11 @@ impl OpenAiParser {
         let Some(usage) = obj.get("usage").filter(|u| !u.is_null()) else {
             return;
         };
-        // Entrée : `prompt_tokens` (Chat) ou `input_tokens` (Responses).
+        // Input: `prompt_tokens` (Chat) or `input_tokens` (Responses).
         if let Some(v) = first_u64(usage, &["prompt_tokens", "input_tokens"]) {
             self.tokens_in = Some(v);
         }
-        // Sortie : `completion_tokens` (Chat) ou `output_tokens` (Responses).
+        // Output: `completion_tokens` (Chat) or `output_tokens` (Responses).
         if let Some(v) = first_u64(usage, &["completion_tokens", "output_tokens"]) {
             self.tokens_out = Some(v);
         }
@@ -122,7 +123,7 @@ impl OpenAiParser {
         }
     }
 
-    /// Non-stream : un seul objet JSON dans tout le buffer (Chat ou Responses).
+    /// Non-stream: a single JSON object across the whole buffer (Chat or Responses).
     fn parse_raw(&self) -> Option<Usage> {
         let bytes = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
         let json: Value = serde_json::from_slice(bytes).ok()?;
@@ -135,21 +136,21 @@ impl OpenAiParser {
                 .map(str::to_string),
             tokens_in: first_u64(usage, &["prompt_tokens", "input_tokens"]),
             tokens_out: first_u64(usage, &["completion_tokens", "output_tokens"]),
-            // OpenAI n'a pas la notion de « cache creation » d'Anthropic.
+            // OpenAI has no equivalent to Anthropic's "cache creation" concept.
             cache_creation: None,
             cache_read: cached_tokens(usage),
         })
     }
 }
 
-/// Premier des champs présents, lu en `u64` (gère les deux noms d'une même notion).
+/// First of the given keys that's present, read as a `u64` (handles both names for the same concept).
 fn first_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_u64))
 }
 
-/// Tokens servis par le cache : `cached_tokens` sous `prompt_tokens_details` (Chat)
-/// ou `input_tokens_details` (Responses). Déjà inclus dans l'entrée — informatif.
+/// Tokens served from cache: `cached_tokens` under `prompt_tokens_details` (Chat)
+/// or `input_tokens_details` (Responses). Already included in the input total — informational only.
 fn cached_tokens(usage: &Value) -> Option<u64> {
     for parent in ["prompt_tokens_details", "input_tokens_details"] {
         if let Some(v) = usage
@@ -165,8 +166,8 @@ fn cached_tokens(usage: &Value) -> Option<u64> {
 
 impl UsageParser for OpenAiParser {
     fn feed(&mut self, chunk: &[u8]) {
-        // Garde-fou mémoire : une réponse anormalement grosse (amont compromis, ou une « ligne »
-        // SSE sans `\n`) ne doit pas faire croître le buffer sans borne.
+        // Memory safeguard: an abnormally large response (a misbehaving upstream, or an SSE
+        // "line" with no `\n`) must not grow the buffer without bound.
         if self.buffer.len() >= MAX_BUFFER {
             return;
         }
@@ -175,7 +176,7 @@ impl UsageParser for OpenAiParser {
         if self.mode == Mode::Sse {
             self.process_sse_lines();
         }
-        // En Raw, on laisse tout dans le buffer : on parse à la fin, dans usage().
+        // In Raw mode, everything stays in the buffer and is parsed later, in usage().
     }
 
     fn usage(&self) -> Option<Usage> {
@@ -200,8 +201,8 @@ impl UsageParser for OpenAiParser {
 mod tests {
     use super::*;
 
-    // Chat Completions en flux : chunks de contenu avec usage=null, puis un chunk final
-    // (choices vide) qui porte le bloc usage — vu seulement avec stream_options.include_usage.
+    // Streaming Chat Completions: content chunks with usage=null, followed by a final chunk
+    // (empty choices) that carries the usage block — only seen with stream_options.include_usage.
     const CHAT_SSE: &str = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Salut\"},\"finish_reason\":null}],\"usage\":null}\n\
 \n\
 data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\
@@ -211,7 +212,7 @@ data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gp
 data: [DONE]\n\
 \n";
 
-    // Responses en flux : on ne lit que l'évènement terminal response.completed, à response.usage.
+    // Streaming Responses: only the terminal response.completed event is read, under response.usage.
     const RESPONSES_SSE: &str = "event: response.output_text.delta\n\
 data: {\"type\":\"response.output_text.delta\",\"delta\":\"Salut\"}\n\
 \n\
@@ -220,37 +221,37 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\
 \n";
 
     #[test]
-    fn chat_sse_lit_le_chunk_final() {
+    fn chat_sse_reads_final_chunk() {
         let mut p = OpenAiParser::default();
         p.feed(CHAT_SSE.as_bytes());
-        let u = p.usage().expect("une mesure");
+        let u = p.usage().expect("a measurement");
         assert_eq!(u.provider.as_deref(), Some("openai"));
         assert_eq!(u.model.as_deref(), Some("gpt-4o-mini"));
         assert_eq!(u.tokens_in, Some(18));
         assert_eq!(u.tokens_out, Some(9));
-        assert_eq!(u.cache_read, Some(12)); // déjà inclus dans les 18 d'entrée
-        assert_eq!(u.cache_creation, None); // notion absente chez OpenAI
+        assert_eq!(u.cache_read, Some(12)); // already included in the 18 input tokens
+        assert_eq!(u.cache_creation, None); // OpenAI has no such concept
     }
 
     #[test]
-    fn chat_sse_coupe_en_deux() {
-        // On coupe le flux en plein milieu (souvent au milieu d'une ligne).
+    fn chat_sse_split_in_two() {
+        // Split the stream right down the middle (often mid-line).
         let bytes = CHAT_SSE.as_bytes();
         let mid = bytes.len() / 2;
         let mut p = OpenAiParser::default();
         p.feed(&bytes[..mid]);
         p.feed(&bytes[mid..]);
-        let u = p.usage().expect("une mesure");
+        let u = p.usage().expect("a measurement");
         assert_eq!(u.tokens_in, Some(18));
         assert_eq!(u.tokens_out, Some(9));
         assert_eq!(u.cache_read, Some(12));
     }
 
     #[test]
-    fn responses_sse_lit_l_evenement_terminal() {
+    fn responses_sse_reads_terminal_event() {
         let mut p = OpenAiParser::default();
         p.feed(RESPONSES_SSE.as_bytes());
-        let u = p.usage().expect("une mesure");
+        let u = p.usage().expect("a measurement");
         assert_eq!(u.model.as_deref(), Some("gpt-4.1-mini"));
         assert_eq!(u.tokens_in, Some(31));
         assert_eq!(u.tokens_out, Some(14));
@@ -263,7 +264,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\
         let body = "{\"id\":\"chatcmpl-2\",\"object\":\"chat.completion\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Salut\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":16,\"total_tokens\":58,\"prompt_tokens_details\":{\"cached_tokens\":40}}}";
         let mut p = OpenAiParser::default();
         p.feed(body.as_bytes());
-        let u = p.usage().expect("une mesure");
+        let u = p.usage().expect("a measurement");
         assert_eq!(u.model.as_deref(), Some("gpt-4o"));
         assert_eq!(u.tokens_in, Some(42));
         assert_eq!(u.tokens_out, Some(16));
@@ -276,7 +277,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\
         let body = "{\"id\":\"resp_2\",\"object\":\"response\",\"model\":\"gpt-4.1\",\"usage\":{\"input_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":20,\"output_tokens_details\":{\"reasoning_tokens\":12},\"total_tokens\":70}}";
         let mut p = OpenAiParser::default();
         p.feed(body.as_bytes());
-        let u = p.usage().expect("une mesure");
+        let u = p.usage().expect("a measurement");
         assert_eq!(u.model.as_deref(), Some("gpt-4.1"));
         assert_eq!(u.tokens_in, Some(50));
         assert_eq!(u.tokens_out, Some(20));
@@ -284,34 +285,34 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\
     }
 
     #[test]
-    fn chat_sse_sans_chunk_usage_rend_none() {
-        // include_usage non demandé → aucun chunk ne porte usage : pas de mesure.
+    fn chat_sse_without_usage_chunk_returns_none() {
+        // include_usage not requested -> no chunk carries usage: no measurement.
         let mut p = OpenAiParser::default();
         p.feed(b"data: {\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}],\"usage\":null}\n\n");
         p.feed(b"data: [DONE]\n\n");
         assert!(
             p.usage().is_none(),
-            "sans bloc usage, pas de mesure (et le [DONE] ne casse rien)"
+            "no usage block means no measurement (and [DONE] doesn't break anything)"
         );
     }
 
     #[test]
-    fn responses_ignore_les_deltas() {
-        // Seul response.completed compte : un delta intermédiaire ne doit rien renseigner.
+    fn responses_ignores_deltas() {
+        // Only response.completed counts: an intermediate delta must not populate anything.
         let mut p = OpenAiParser::default();
         p.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"abc\"}\n\n");
-        assert!(p.usage().is_none(), "un delta seul ne donne pas de mesure");
+        assert!(p.usage().is_none(), "a delta alone yields no measurement");
     }
 
     #[test]
-    fn json_avec_bom_est_lu_en_raw() {
+    fn json_with_bom_is_read_as_raw() {
         let mut p = OpenAiParser::default();
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(
             b"{\"object\":\"chat.completion\",\"model\":\"gpt-4o\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}",
         );
         p.feed(&bytes);
-        let u = p.usage().expect("mesure malgré le BOM");
+        let u = p.usage().expect("a measurement despite the BOM");
         assert_eq!(u.tokens_in, Some(3));
         assert_eq!(u.tokens_out, Some(2));
     }

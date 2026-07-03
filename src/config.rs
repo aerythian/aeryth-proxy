@@ -1,22 +1,22 @@
-//! Réglages : valeurs par défaut < fichier `~/.aery/config.toml` < variables d'environnement.
-//! Le fichier peut être posé par l'utilisateur (ou, à terme, par `aery setup`) ; sinon les
-//! variables d'environnement suffisent.
+//! Settings: default values < `~/.aery/config.toml` file < environment variables.
+//! The file can be placed by the user (or, eventually, by `aery setup`); otherwise
+//! environment variables alone are sufficient.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
 pub struct Config {
-    /// Port d'écoute du relais.
+    /// Port the relay listens on.
     pub port: u16,
-    /// Amont par défaut (Anthropic). Le routage multi-IA passe par le catalogue.
+    /// Default upstream (Anthropic). Multi-provider routing goes through the catalog.
     pub upstream: String,
-    /// Serveur d'ingestion + clé locale (envoi des mesures au cloud).
+    /// Ingestion server + local key (sends metrics to the cloud).
     pub ingest_url: Option<String>,
     pub ingest_key: Option<String>,
 }
 
-/// Emplacement du fichier de config : `~/.aery/config.toml`.
+/// Location of the config file: `~/.aery/config.toml`.
 pub fn config_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_default()
@@ -24,8 +24,8 @@ pub fn config_path() -> PathBuf {
         .join("config.toml")
 }
 
-/// `true` si l'URL est en https, ou en http vers localhost (toléré en dev/tests). Sert à refuser
-/// qu'un secret (clé API vers l'amont, secret d'ingestion) parte en clair vers un hôte distant.
+/// `true` if the URL is https, or http to localhost (allowed for dev/tests). Used to reject
+/// sending a secret (upstream API key, ingestion secret) in plaintext to a remote host.
 pub fn is_tls_safe(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
@@ -37,14 +37,14 @@ pub fn is_tls_safe(url: &str) -> bool {
     false
 }
 
-/// Écrit (ou met à jour) les identifiants d'ingestion dans `~/.aery/config.toml`, en **préservant**
-/// les autres réglages déjà présents (port, amont). Utilisé par `aery setup`.
+/// Writes (or updates) the ingestion credentials in `~/.aery/config.toml`, **preserving**
+/// any other settings already present (port, upstream). Used by `aery setup`.
 pub fn write_ingest(ingest_url: &str, ingest_key: &str) -> anyhow::Result<()> {
-    // Le jeton `aery setup` est une entrée NON FIABLE : on valide l'URL d'ingestion AVANT de
-    // l'écrire (sinon un jeton malveillant ferait POSTer les mesures vers un hôte arbitraire — SSRF).
+    // The `aery setup` token is UNTRUSTED input: we validate the ingestion URL BEFORE
+    // writing it (otherwise a malicious token could make us POST metrics to an arbitrary host — SSRF).
     anyhow::ensure!(
         is_tls_safe(ingest_url),
-        "URL d'ingestion non sécurisée : {ingest_url} — exige https:// (http:// seulement vers localhost)."
+        "unsafe ingestion URL: {ingest_url} — requires https:// (http:// only allowed to localhost)."
     );
     let path = config_path();
     if let Some(dir) = path.parent() {
@@ -57,12 +57,12 @@ pub fn write_ingest(ingest_url: &str, ingest_key: &str) -> anyhow::Result<()> {
     doc["ingest_url"] = toml_edit::value(ingest_url);
     doc["ingest_key"] = toml_edit::value(ingest_key);
     std::fs::write(&path, doc.to_string())?;
-    // Le fichier contient le secret d'ingestion → lisible par le seul propriétaire (Unix).
+    // The file contains the ingestion secret -> readable only by the owner (Unix).
     restrict_to_owner(&path);
     Ok(())
 }
 
-/// Restreint un fichier (et son dossier) au seul propriétaire. Unix : 0600 / 0700 ; best-effort.
+/// Restricts a file (and its directory) to the owner only. Unix: 0600 / 0700; best-effort.
 #[cfg(unix)]
 fn restrict_to_owner(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -72,33 +72,33 @@ fn restrict_to_owner(path: &Path) {
     }
 }
 
-/// Sur Windows, le fichier hérite des ACL du profil utilisateur (déjà restreint au compte).
+/// On Windows, the file inherits the user profile's ACLs (already restricted to the account).
 #[cfg(not(unix))]
 fn restrict_to_owner(_path: &Path) {}
 
 impl Config {
-    /// Charge la config : défauts, recouverts par le fichier, recouverts par les variables d'env.
+    /// Loads the config: defaults, overridden by the file, overridden by env variables.
     pub fn load() -> anyhow::Result<Self> {
         let file = FileConfig::read();
         let upstream = env::var("AERY_UPSTREAM")
             .ok()
             .or(file.upstream)
             .unwrap_or_else(|| "https://api.anthropic.com".to_string());
-        // Sécurité : on relaie la clé API du client vers l'amont. On exige TLS (sauf localhost,
-        // toléré en dev/tests), sinon la clé transiterait en clair sur le réseau.
+        // Security: we relay the client's API key to the upstream. We require TLS (except for
+        // localhost, allowed for dev/tests), otherwise the key would travel in plaintext over the network.
         anyhow::ensure!(
             is_tls_safe(&upstream),
-            "amont non sécurisé : {upstream} — exige https:// (http:// seulement vers localhost), sinon la clé API transiterait en clair."
+            "unsafe upstream: {upstream} — requires https:// (http:// only allowed to localhost), otherwise the API key would travel in plaintext."
         );
-        // Défense en profondeur : une URL d'ingestion non sûre (config éditée à la main) est
-        // ignorée plutôt qu'utilisée — on n'envoie jamais les mesures en clair vers un hôte distant.
+        // Defense in depth: an unsafe ingestion URL (hand-edited config) is ignored rather than
+        // used — we never send metrics in plaintext to a remote host.
         let ingest_url = env::var("AERY_INGEST_URL")
             .ok()
             .or(file.ingest_url)
             .filter(|u| {
                 let ok = is_tls_safe(u);
                 if !ok {
-                    tracing::warn!("ingest_url non sécurisée ({u}) — ingestion désactivée");
+                    tracing::warn!("unsafe ingest_url ({u}) — ingestion disabled");
                 }
                 ok
             });
@@ -115,7 +115,7 @@ impl Config {
     }
 }
 
-/// Ce qu'on a pu lire du fichier (tout est optionnel).
+/// Whatever we managed to read from the file (everything is optional).
 #[derive(Default)]
 struct FileConfig {
     port: Option<u16>,
@@ -154,7 +154,7 @@ mod tests {
     use super::is_tls_safe;
 
     #[test]
-    fn tls_safe_accepte_https_et_localhost() {
+    fn tls_safe_accepts_https_and_localhost() {
         assert!(is_tls_safe("https://api.anthropic.com"));
         assert!(is_tls_safe("https://ingest.aery.com/v1/w/a/b/events"));
         assert!(is_tls_safe("http://localhost:3000/x"));
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_safe_refuse_http_distant_et_inconnu() {
+    fn tls_safe_rejects_remote_http_and_unknown_schemes() {
         assert!(!is_tls_safe("http://attacker.tld/collect"));
         assert!(!is_tls_safe("http://169.254.169.254/latest/meta-data/"));
         assert!(!is_tls_safe("ftp://x"));

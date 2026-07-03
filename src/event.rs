@@ -1,5 +1,5 @@
-//! La mesure envoyée au serveur. Valeur pure, calquée sur le contrat (`INGESTION_CONTRACT.md`).
-//! Les champs JSON suivent le contrat (camelCase via serde rename).
+//! The measurement sent to the server. A pure value, mirroring the contract (`INGESTION_CONTRACT.md`).
+//! JSON fields follow the contract (camelCase via serde rename).
 
 use crate::usage::Usage;
 use serde::Serialize;
@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageEvent {
-    /// Date de la mesure, en millisecondes depuis epoch.
+    /// Timestamp of the measurement, in milliseconds since the epoch.
     pub ts: u64,
     pub host: String,
     #[serde(rename = "toolStatus")]
@@ -29,8 +29,8 @@ pub struct UsageEvent {
 }
 
 impl UsageEvent {
-    /// Construit l'event à partir d'une mesure brute + le contexte de la requête.
-    /// En OSS, `toolStatus` est toujours "unknown" (pas de classification approuvé/shadow).
+    /// Builds the event from a raw measurement plus the request context.
+    /// In OSS, `toolStatus` is always "unknown" (no approved/shadow classification).
     pub fn from_usage(
         usage: Usage,
         host: String,

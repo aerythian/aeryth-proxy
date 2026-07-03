@@ -1,8 +1,8 @@
-//! `aery setup <clé>` : le parcours d'installation OSS en UNE commande.
+//! `aery setup <key>`: the one-command OSS onboarding flow.
 //!
-//! À partir de la clé fournie par le tableau de bord (un jeton opaque `aery_…` qui encode l'URL
-//! d'ingestion et le secret), on enchaîne : écrire `~/.aery/config.toml`, brancher les outils IA
-//! détectés, activer le démarrage auto, et lancer le relais. Plus aucune variable d'env à poser.
+//! Starting from the key provided by the dashboard (an opaque `aery_…` token that encodes the
+//! ingest URL and the secret), we chain: write `~/.aery/config.toml`, wire up the detected AI
+//! tools, enable auto-start, and launch the relay. No more environment variables to set.
 
 use std::io::Read;
 
@@ -10,21 +10,21 @@ use anyhow::Context;
 use base64::Engine;
 use serde::Deserialize;
 
-/// Ce que le jeton encode : où envoyer les mesures, et avec quel secret.
+/// What the token encodes: where to send metrics, and with which secret.
 #[derive(Deserialize)]
 struct Credentials {
     url: String,
     secret: String,
 }
 
-/// Déroule l'installation complète à partir de la clé.
+/// Runs the full setup flow starting from the key.
 pub fn run(key: Option<&str>) -> anyhow::Result<()> {
     let token = resolve_token(key)?;
     let creds = parse_token(&token)?;
 
     crate::config::write_ingest(&creds.url, &creds.secret)?;
     println!(
-        "✓ config écrite : {}",
+        "✓ config written: {}",
         crate::config::config_path().display()
     );
 
@@ -35,19 +35,19 @@ pub fn run(key: Option<&str>) -> anyhow::Result<()> {
     crate::service::install(false)?;
     start_now();
 
-    println!("\nTerminé ✦ Lance tes outils normalement — ta conso remonte au tableau de bord.");
-    println!("Pour tout retirer : aery uninstall puis aery service uninstall");
+    println!("\nDone ✦ Run your tools as usual — your usage will show up on the dashboard.");
+    println!("To remove everything: aery uninstall then aery service uninstall");
     Ok(())
 }
 
-/// Récupère le jeton sans le faire transiter par la ligne de commande quand c'est possible :
-/// argument explicite (déconseillé, on avertit) > variable `AERY_TOKEN` > entrée standard.
-/// (Un jeton en argv reste dans l'historique du shell et est visible des autres processus.)
+/// Retrieves the token without letting it pass through the command line when possible:
+/// explicit argument (discouraged, we warn) > `AERY_TOKEN` environment variable > standard input.
+/// (A token passed via argv stays in the shell history and is visible to other processes.)
 fn resolve_token(key: Option<&str>) -> anyhow::Result<String> {
     if let Some(k) = key {
         eprintln!(
-            "⚠ jeton passé en argument : il reste dans l'historique du shell et est visible des \
-             autres processus. Préfère :  echo <jeton> | aery setup"
+            "⚠ token passed as an argument: it stays in the shell history and is visible to \
+             other processes. Prefer:  echo <token> | aery setup"
         );
         return Ok(k.to_string());
     }
@@ -57,33 +57,34 @@ fn resolve_token(key: Option<&str>) -> anyhow::Result<String> {
     let mut buf = String::new();
     std::io::stdin()
         .read_to_string(&mut buf)
-        .context("lecture du jeton sur l'entrée standard")?;
+        .context("reading the token from standard input")?;
     let token = buf.trim().to_string();
     anyhow::ensure!(
         !token.is_empty(),
-        "aucun jeton fourni — passe-le sur l'entrée standard (echo <jeton> | aery setup), via AERY_TOKEN, ou en argument."
+        "no token provided — pass it via standard input (echo <token> | aery setup), via AERY_TOKEN, or as an argument."
     );
     Ok(token)
 }
 
-/// Décode le jeton `aery_<base64url(json)>` en identifiants d'ingestion.
+/// Decodes the `aery_<base64url(json)>` token into ingest credentials.
 fn parse_token(key: &str) -> anyhow::Result<Credentials> {
     let b64 = key
         .strip_prefix("aery_")
-        .context("clé invalide : un jeton du tableau de bord commence par « aery_ »")?;
+        .context("invalid key: a dashboard token starts with \"aery_\"")?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(b64)
-        .context("clé invalide : encodage illisible")?;
-    serde_json::from_slice(&bytes).context("clé invalide : contenu illisible")
+        .context("invalid key: unreadable encoding")?;
+    serde_json::from_slice(&bytes).context("invalid key: unreadable content")
 }
 
-/// Démarre le relais immédiatement. Sur Unix, `service install` l'a déjà lancé (launchctl /
-/// systemctl `--now`) ; sur Windows, la clé Run ne démarre qu'à la session suivante — on lance
-/// donc maintenant, caché.
+/// Starts the relay immediately. On Unix, `service install` has already launched it (launchctl /
+/// systemctl `--now`); on Windows, the Run key only kicks in at the next session — so we launch
+/// it now instead, hidden.
 fn start_now() {
-    // Sur Windows, on lance le relais par le MÊME mécanisme que le démarrage auto : `wscript` +
-    // le `.vbs` caché (écrit juste avant par `service install`). `wscript` détache vraiment le
-    // relais du terminal appelant et se termine aussitôt → `aery setup` rend la main tout de suite.
+    // On Windows, we launch the relay through the SAME mechanism as auto-start: `wscript` +
+    // the hidden `.vbs` script (written just before by `service install`). `wscript` fully
+    // detaches the relay from the calling terminal and exits immediately → `aery setup` returns
+    // control right away.
     #[cfg(windows)]
     {
         let Some(vbs) = crate::config::config_path()
@@ -91,12 +92,12 @@ fn start_now() {
             .map(|d| d.join("launch-hidden.vbs"))
             .filter(|p| p.exists())
         else {
-            println!("⚠ lanceur absent — le relais démarrera à la prochaine ouverture de session");
+            println!("⚠ launcher missing — the relay will start at the next login");
             return;
         };
         match std::process::Command::new("wscript.exe").arg(&vbs).spawn() {
-            Ok(_) => println!("✓ relais démarré en arrière-plan"),
-            Err(e) => println!("⚠ relais non démarré ({e}) — il démarrera à la prochaine session"),
+            Ok(_) => println!("✓ relay started in the background"),
+            Err(e) => println!("⚠ relay not started ({e}) — it will start at the next session"),
         }
     }
 }
@@ -107,14 +108,14 @@ mod tests {
     use base64::Engine;
 
     #[test]
-    fn decode_url_et_secret() {
+    fn decodes_url_and_secret() {
         let json =
             r#"{"url":"https://ingest.aery.com/api/v1/w/ws1/key1/events","secret":"sek_abc"}"#;
         let token = format!(
             "aery_{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
         );
-        let creds = parse_token(&token).expect("jeton valide");
+        let creds = parse_token(&token).expect("valid token");
         assert_eq!(
             creds.url,
             "https://ingest.aery.com/api/v1/w/ws1/key1/events"
@@ -123,12 +124,12 @@ mod tests {
     }
 
     #[test]
-    fn rejette_sans_prefixe() {
-        assert!(parse_token("pas_un_jeton").is_err());
+    fn rejects_missing_prefix() {
+        assert!(parse_token("not_a_token").is_err());
     }
 
     #[test]
-    fn rejette_base64_invalide() {
-        assert!(parse_token("aery_!!!pas-du-base64!!!").is_err());
+    fn rejects_invalid_base64() {
+        assert!(parse_token("aery_!!!not-base64!!!").is_err());
     }
 }

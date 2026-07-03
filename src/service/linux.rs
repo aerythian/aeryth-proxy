@@ -1,4 +1,4 @@
-//! Démarrage auto Linux via un service utilisateur systemd (`~/.config/systemd/user`).
+//! Linux autostart via a systemd user service (`~/.config/systemd/user`).
 
 use super::{current_exe, run, ServiceManager, ServiceStatus};
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ impl SystemdUser {
 
 impl ServiceManager for SystemdUser {
     fn mechanism(&self) -> &'static str {
-        "service utilisateur systemd"
+        "systemd user service"
     }
 
     fn install(&self, dry_run: bool) -> anyhow::Result<String> {
@@ -26,7 +26,7 @@ impl ServiceManager for SystemdUser {
         let path = Self::unit_path();
         if dry_run {
             return Ok(format!(
-                "écrit {} + systemctl --user enable --now",
+                "writes {} + systemctl --user enable --now",
                 path.display()
             ));
         }
@@ -40,20 +40,20 @@ impl ServiceManager for SystemdUser {
         std::fs::write(&path, unit)?;
         run("systemctl", &["--user", "daemon-reload"])?;
         run("systemctl", &["--user", "enable", "--now", UNIT])?;
-        Ok(format!("service systemd utilisateur '{UNIT}' activé"))
+        Ok(format!("systemd user service '{UNIT}' enabled"))
     }
 
     fn uninstall(&self, dry_run: bool) -> anyhow::Result<String> {
         let path = Self::unit_path();
         if dry_run {
             return Ok(format!(
-                "systemctl --user disable --now + suppression de {}",
+                "systemctl --user disable --now + remove {}",
                 path.display()
             ));
         }
         let _ = run("systemctl", &["--user", "disable", "--now", UNIT]);
         std::fs::remove_file(&path).ok();
-        Ok(format!("service '{UNIT}' désactivé"))
+        Ok(format!("service '{UNIT}' disabled"))
     }
 
     fn status(&self) -> anyhow::Result<ServiceStatus> {

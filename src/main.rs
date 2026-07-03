@@ -1,6 +1,6 @@
-//! Point d'entrée du binaire. La logique vit dans la bibliothèque `aery_proxy` ; ici on ne fait
-//! que router la commande : lancer le relais, le superviser, brancher les outils, ou gérer le
-//! démarrage auto. Seul `run` a besoin du runtime async — le reste est synchrone.
+//! Binary entry point. The logic lives in the `aery_proxy` library; this file only routes
+//! commands: launching the relay, supervising it, wiring up tools, or managing autostart.
+//! Only `run` needs the async runtime — everything else is synchronous.
 
 use aery_proxy::cli::{Cli, Command, ServiceAction};
 use aery_proxy::{config::Config, install, service, setup, supervisor, telemetry, AppState};
@@ -26,18 +26,18 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Lance le relais. Construit le runtime Tokio à la demande (les autres commandes n'en ont pas
-/// besoin : inutile de payer un runtime pour `install` ou `status`).
+/// Launches the relay. Builds the Tokio runtime on demand (the other commands don't need
+/// one: no point paying for a runtime just for `install` or `status`).
 fn run_relay() -> anyhow::Result<()> {
     telemetry::init();
-    // L'état est construit DANS le runtime : l'ingestion démarre son worker via `tokio::spawn`,
-    // qui exige un reactor actif. (Le construire avant `block_on` paniquerait au démarrage.)
+    // The state is built INSIDE the runtime: ingestion starts its worker via `tokio::spawn`,
+    // which requires an active reactor. (Building it before `block_on` would panic at startup.)
     tokio::runtime::Runtime::new()?.block_on(async {
         let state = AppState::from_config(Config::load()?);
         match &state.ingest {
-            Some(_) => tracing::info!("envoi au serveur : activé"),
+            Some(_) => tracing::info!("server reporting: enabled"),
             None => tracing::info!(
-                "envoi au serveur : désactivé (AERY_INGEST_URL absent) — mesures loggées seulement"
+                "server reporting: disabled (AERY_INGEST_URL not set) — metrics logged only"
             ),
         }
         aery_proxy::run(state).await

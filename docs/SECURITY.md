@@ -1,157 +1,157 @@
-# Sécurité
+# Security
 
-> Le relais aery-proxy tourne **sur ta machine**, voit passer tes requêtes vers les IA, et lit ta clé API pour les transmettre. Autant être clair sur ce qu'il fait, ce qu'il ne fait pas, et ce qui reste à durcir. Conception : [ARCHITECTURE.md](ARCHITECTURE.md). Les réglages et le format du jeton : [CONFIGURATION.md](CONFIGURATION.md).
-
----
-
-## La promesse
-
-Le relais mesure ta consommation. Il ne lit pas tes prompts.
-
-Concrètement, **seules des métadonnées numériques** quittent ta machine : combien de tokens, quel modèle, quel fournisseur, combien de temps a mis la réponse. **Jamais** le contenu de tes prompts, **jamais** le contenu des réponses, **jamais** ta clé API.
-
-Cet invariant n'est pas qu'une intention : il a été **vérifié dans le code** (voir [le modèle de menace](#le-modèle-de-menace) et [l'audit](#ce-qui-a-été-audité)). La clé API n'est ni écrite dans les logs, ni renvoyée au client : elle ne part **que** vers la vraie IA, exactement comme si ton outil l'appelait en direct.
+> aery-proxy runs **on your machine**, sits in the path of your requests to AI providers, and reads your API key to forward them. So let's be clear about what it does, what it doesn't do, and what still needs hardening. Design: [ARCHITECTURE.md](ARCHITECTURE.md). Settings and the token format: [CONFIGURATION.md](CONFIGURATION.md).
 
 ---
 
-## Ce qui est mesuré, exactement
+## The promise
 
-Le relais lit la réponse de l'IA **au passage** pour en extraire les compteurs de tokens, puis construit une mesure (`UsageEvent`) qu'il envoie au serveur. Voici **tous** les champs de cette mesure — il n'y en a pas d'autres (source : `src/event.rs`) :
+The relay measures your usage. It does not read your prompts.
 
-| Champ | Type | Ce que c'est |
+Concretely, **only numeric metadata** ever leaves your machine: how many tokens, which model, which provider, how long the response took. **Never** the content of your prompts, **never** the content of the responses, **never** your API key.
+
+This invariant isn't just an intention — it's **verified in the code** (see [the threat model](#the-threat-model) and [what's been audited](#whats-been-audited)). The API key is never written to logs or returned to the client: it only ever goes **to the real AI provider**, exactly as if your tool were calling it directly.
+
+---
+
+## What gets measured, exactly
+
+The relay reads the AI's response **as it streams through** to extract token counts, then builds a measurement (`UsageEvent`) that it sends to the server. Here are **all** the fields in that measurement — there are no others (source: `src/event.rs`):
+
+| Field | Type | What it is |
 |---|---|---|
-| `ts` | nombre | date de la mesure (millisecondes depuis epoch) |
-| `host` | texte court | l'hôte de l'**amont** réellement appelé (ex. `api.anthropic.com`) — déduit du fournisseur routé, pas de l'en-tête `Host` envoyé par l'outil |
-| `toolStatus` | texte court | toujours `"unknown"` en OSS (pas de classification approuvé/shadow) |
-| `provider` | texte court | le fournisseur (`anthropic`, `openai`, `gemini`) |
-| `model` | texte court | le modèle (ex. `claude-3-5-sonnet-20241022`) |
-| `tokensIn` | nombre | tokens en entrée |
-| `tokensOut` | nombre | tokens en sortie |
-| `cacheCreation` | nombre | tokens écrits dans le cache |
-| `cacheRead` | nombre | tokens lus depuis le cache |
-| `latencyMs` | nombre | temps entre la requête et le **début** de la réponse de l'IA |
-| `appSource` | texte court | l'outil qui a émis la requête, lu dans son en-tête `User-Agent` (ex. `claude-code`) |
+| `ts` | number | timestamp of the measurement (milliseconds since epoch) |
+| `host` | short string | the **upstream** host actually called (e.g. `api.anthropic.com`) — derived from the routed provider, not from the `Host` header sent by the tool |
+| `toolStatus` | short string | always `"unknown"` in OSS (no approved/shadow classification) |
+| `provider` | short string | the provider (`anthropic`, `openai`, `gemini`) |
+| `model` | short string | the model (e.g. `claude-3-5-sonnet-20241022`) |
+| `tokensIn` | number | input tokens |
+| `tokensOut` | number | output tokens |
+| `cacheCreation` | number | tokens written to cache |
+| `cacheRead` | number | tokens read from cache |
+| `latencyMs` | number | time between the request and the **start** of the AI's response |
+| `appSource` | short string | the tool that issued the request, read from its `User-Agent` header (e.g. `claude-code`) |
 
-C'est tout. Que des nombres et de courtes étiquettes techniques. Le lecteur de conso (`src/usage/`) ne sait extraire **que** ces compteurs : il repère les blocs `usage` / `usageMetadata` dans la réponse et ignore le reste. Aucun texte de prompt ou de réponse n'est conservé ni transmis. Le coût et le CO₂ ne sont **pas** calculés ici — ça se fait côté serveur, à partir de ces seules métadonnées.
+That's it. Just numbers and short technical labels. The usage reader (`src/usage/`) can extract **only** these counters: it locates the `usage` / `usageMetadata` blocks in the response and ignores everything else. No prompt or response text is ever retained or transmitted. Cost and CO₂ are **not** computed here — that happens server-side, from this metadata alone.
 
-> `appSource` est repris **tel quel** du `User-Agent` de l'outil, pas de toi : c'est l'étiquette que met l'outil (par exemple `claude-code`, `codex`) — pas un identifiant personnel. Le relais ne la modifie pas et n'en fabrique pas.
-
----
-
-## Le modèle de menace
-
-Le relais s'intercale entre tes outils et les vraies API. On l'a pensé en partant du principe que **plusieurs des choses autour de lui peuvent être hostiles**. Voici les surfaces que l'on prend au sérieux.
-
-### 1. L'amont hostile ou usurpé
-
-Tu crois parler à `api.anthropic.com`, mais un DNS empoisonné, un proxy d'entreprise mal intentionné ou une attaque réseau te branche ailleurs. Cet « amont » peut alors :
-
-- renvoyer une réponse qui ne se termine jamais (slowloris) pour geler ton outil ;
-- renvoyer une **bombe de décompression** (un petit corps compressé qui explose en plusieurs Go) pour saturer ta mémoire ;
-- renvoyer des compteurs de tokens absurdes pour faire planter le relais ou corrompre la mesure.
-
-C'est pourquoi le relais **exige du TLS** vers l'amont (sauf localhost en dev) : sans `https://`, le relais refuse de démarrer, et ta clé ne part jamais en clair.
-
-### 2. Un autre processus local sur ta machine
-
-Le relais écoute sur `127.0.0.1` (la boucle locale). Il n'est **pas** exposé au réseau — un attaquant distant ne peut pas l'atteindre. Mais **un autre programme tournant sous ton compte**, lui, le peut. On considère donc qu'un processus local non privilégié peut :
-
-- ouvrir des connexions vers le relais ;
-- tenter de lire les secrets que le relais pose sur le disque ;
-- tenter de lire les arguments des commandes que tu lances.
-
-### 3. Un jeton `aery setup` malveillant
-
-L'installation se fait avec un jeton fourni par le tableau de bord. Ce jeton encode **deux choses** : l'URL où envoyer les mesures, et le secret pour s'y authentifier. On traite ce jeton comme une **entrée non fiable** : si quelqu'un te refile un faux jeton, il ne doit **pas** pouvoir détourner le relais pour qu'il envoie tes métadonnées **en clair**, ni s'en servir pour atteindre, en `http://`, des services internes à ta machine ou ton réseau (SSRF — y compris les adresses de métadonnées cloud type `169.254.169.254`).
-
-> Limite honnête : la validation impose **du TLS**, pas une liste blanche d'hôtes. Une URL d'ingestion en `https://` vers un hôte **arbitraire** passerait donc le contrôle. Le verrou actuel empêche l'exfiltration *en clair* et le SSRF *en `http://`* vers l'interne ; il ne restreint pas encore la destination HTTPS à notre seul domaine. C'est noté dans les [risques résiduels](#les-risques-résiduels-connus).
-
-### 4. La chaîne d'approvisionnement
-
-Le relais est un binaire qui voit ta clé API. Si une dépendance est compromise, ou si le binaire distribué diffère de celui qui a été audité, le risque est réel. C'est un point que l'on **n'a pas encore entièrement verrouillé** (voir [les risques résiduels](#les-risques-résiduels-connus)).
+> `appSource` is taken **verbatim** from the tool's `User-Agent`, not from you: it's the label the tool sets (for example `claude-code`, `codex`) — not a personal identifier. The relay doesn't modify it or make one up.
 
 ---
 
-## Les protections en place
+## The threat model
 
-Toutes les protections ci-dessous **existent dans le code aujourd'hui**.
+The relay sits between your tools and the real APIs. It was designed on the assumption that **several of the things around it can be hostile**. Here are the surfaces we take seriously.
 
-### Autour de ta clé API
+### 1. A hostile or spoofed upstream
 
-- **TLS exigé vers l'amont.** L'URL amont doit être en `https://` (ou `http://` vers localhost seulement — `localhost`, `127.0.0.1`, `::1` — pour le dev). Sinon le relais refuse de démarrer. Ta clé ne transite donc jamais en clair sur le réseau. (`src/config.rs`, fonction `is_tls_safe`, appelée dans `Config::load`)
-- **Aucun suivi de redirection.** Le relais ne suit **jamais** lui-même une redirection (`redirect::Policy::none()`). Un `3xx` hostile pourrait rejouer ta requête — clé API comprise — vers un autre hôte, car la bibliothèque HTTP ne retire que `Authorization`/`Cookie` sur un saut entre hôtes, **pas** l'en-tête `x-api-key` (l'auth d'Anthropic). On relaie la réponse `3xx` telle quelle au client, qui décidera. (`src/lib.rs`, fonction `http_client`)
-- **Jamais de forward aveugle.** Une requête vers un hôte/chemin que le relais ne reconnaît pas est **rejetée** (404), pas transmise. On n'envoie jamais une clé vers un amont qu'on n'a pas identifié. (`src/providers/catalog.rs`, `src/server/handler.rs`, `src/error.rs`)
-- **La clé n'est ni loggée ni renvoyée.** Les logs n'écrivent jamais d'en-tête sensible ni de corps de requête. La clé ne part que vers l'amont. (`src/telemetry.rs`)
+You think you're talking to `api.anthropic.com`, but poisoned DNS, a malicious corporate proxy, or a network attack routes you elsewhere. That "upstream" could then:
 
-### Autour du jeton et du secret d'ingestion
+- return a response that never completes (slowloris) to freeze your tool;
+- return a **decompression bomb** (a small compressed body that expands into several GB) to exhaust your memory;
+- return bogus token counts to crash the relay or corrupt the measurement.
 
-- **Validation TLS de l'URL d'ingestion (anti-exfiltration en clair, anti-SSRF en `http://`).** L'URL contenue dans le jeton est validée **deux fois** — au moment du `aery setup` avant d'être écrite sur le disque, **et** à chaque chargement de la config — avec la même exigence TLS que l'amont. Une URL en `http://` vers un hôte distant (ou vers une adresse de métadonnées cloud…) est refusée à l'écriture, et ignorée au chargement (l'ingestion est alors simplement désactivée, avec un avertissement dans les logs). (`src/config.rs`, fonctions `write_ingest` et `Config::load`) — *la restriction porte sur le TLS, pas sur une liste d'hôtes autorisés : voir les [risques résiduels](#les-risques-résiduels-connus).*
-- **Jeton lu hors de la ligne de commande.** Le jeton n'a **pas** à être tapé en argument (où il resterait dans l'historique du shell et serait visible des autres processus). Le relais le lit en priorité sur l'entrée standard (`echo <jeton> | aery setup`), puis via la variable `AERY_TOKEN`, et seulement en dernier recours en argument — auquel cas il **avertit** que le jeton est désormais dans l'historique. (`src/setup.rs`, fonction `resolve_token`)
-- **Fichier de config restreint au propriétaire (Unix).** Le fichier `~/.aery/config.toml` contient le secret d'ingestion ; il est écrit avec les permissions `0600` (et le dossier `0700`) sur Linux et macOS — lisible par ton seul compte. Sur Windows, le fichier hérite des ACL de ton profil utilisateur. (`src/config.rs`, fonction `restrict_to_owner`)
+That's why the relay **requires TLS** to the upstream (except for localhost in dev): without `https://`, the relay refuses to start, and your key never travels in the clear.
 
-### Autour de la robustesse (ne jamais casser tes outils, ne jamais faire tomber ta machine)
+### 2. Another local process on your machine
 
-- **Read-timeout vers l'amont.** Une réponse amont **inactive** (en-têtes envoyés puis plus rien) est coupée au bout de 45 s, sans casser un long flux SSE qui émet régulièrement. Sans ça, une connexion gelée immobiliserait une tâche et un descripteur de fichier indéfiniment. (`src/lib.rs`)
-- **Plafond anti-bombe de décompression.** La réponse renvoyée au client est coupée au-delà de **128 Mo** (`MAX_RESPONSE`). La décompression `gzip`/`brotli`/`deflate` est transparente pour que le lecteur de conso lise toujours du clair ; ce plafond évite qu'un petit corps compressé hostile ne matérialise des Go en mémoire. (`src/tee.rs`)
-- **Plafond mémoire sur le corps de requête.** Le corps d'une requête entrante est borné à **8 Mo** (`MAX_BODY`) — large pour des prompts réels, mais borné. (`src/forward.rs`)
-- **Saturation plutôt que débordement.** Les compteurs de tokens lus dans la réponse sont additionnés avec saturation (`saturating_add`) là où c'est nécessaire (sortie = candidats + raisonnement chez Gemini) : un amont qui renvoie des nombres proches du maximum ne fait ni planter le relais (en debug) ni produire une valeur fausse (en release). (`src/usage/google.rs`)
-- **Job Object sous Windows.** Le relais supervisé est rattaché à un Job Object « kill on close » : si le superviseur meurt, l'enfant meurt avec lui (pas de processus orphelin). (`win32job`, `src/supervisor.rs`)
-- **Lanceur Windows échappé.** Le script `.vbs` qui démarre le relais sans fenêtre échappe le chemin de l'exécutable (un guillemet dans le chemin ne peut pas injecter de code exécuté à l'ouverture de session). (`src/service/windows.rs`, fonction `vbs_escape`)
+The relay listens on `127.0.0.1` (the loopback interface). It is **not** exposed to the network — a remote attacker cannot reach it. But **another program running under your account** can. So we assume an unprivileged local process could:
 
-### Au niveau du code
+- open connections to the relay;
+- attempt to read the secrets the relay writes to disk;
+- attempt to read the arguments of the commands you run.
 
-- **`#![forbid(unsafe_code)]`** sur le crate du relais : aucun bloc `unsafe` dans notre propre code. (`src/lib.rs`) — voir la nuance dans les [risques résiduels](#les-risques-résiduels-connus).
-- **L'objet de config ne dérive pas `Debug`** : pas de risque d'imprimer le secret par mégarde dans un log.
-- **Tests ciblés sur les invariants** (la mesure remonte même si le client coupe, le routage rejette l'inconnu, l'install est réversible…) et **clippy `pedantic`** activé sur le crate (`#![warn(clippy::pedantic)]`), la CI traitant tout warning clippy comme une erreur (`cargo clippy --all-targets -- -D warnings`), rejoué sur Linux, macOS et Windows.
+### 3. A malicious `aery setup` token
 
----
+Installation uses a token provided by the dashboard. This token encodes **two things**: the URL to send measurements to, and the secret to authenticate with it. We treat this token as **untrusted input**: if someone hands you a fake token, it must **not** be able to hijack the relay into sending your metadata **in the clear**, nor use it to reach, over `http://`, services internal to your machine or network (SSRF — including cloud metadata addresses like `169.254.169.254`).
 
-## Ce qui a été audité
+> Honest limitation: validation enforces **TLS**, not a host allowlist. An ingestion URL over `https://` to an **arbitrary** host would therefore pass the check. The current safeguard prevents plaintext exfiltration and `http://` SSRF toward internal targets; it does not yet restrict the HTTPS destination to our domain alone. This is noted in [residual risks](#known-residual-risks).
 
-L'invariant central — **aucune donnée sensible ne quitte ta machine, hormis des métadonnées numériques** — repose sur des points précis du code, tous couverts par des tests automatiques (`src/…` et `tests/`) :
+### 4. The supply chain
 
-- la mesure ne contient que les champs listés plus haut (`src/event.rs`, `src/usage/`) ;
-- la clé API n'est ni loggée ni renvoyée (`src/telemetry.rs`, `src/forward.rs`) ;
-- une requête vers un amont inconnu est rejetée plutôt que forwardée (`tests/` → routage, `src/providers/catalog.rs`) ;
-- la mesure remonte même si le client coupe en plein flux (`src/tee.rs`) ;
-- une réponse compressée est bien décompressée puis mesurée sans fuite (`tests/passthrough.rs`) ;
-- l'installation des outils est **réversible** et préserve la config existante (`tests/install.rs`).
-
-La CI rejoue ces tests sur les trois OS à chaque changement, et un audit des dépendances (`cargo-audit` via `rustsec/audit-check`) tourne à chaque PR **et** une fois par semaine pour attraper les nouvelles advisories RustSec.
+The relay is a binary that sees your API key. If a dependency is compromised, or if the distributed binary differs from the one that was audited, the risk is real. This is a point we **haven't fully locked down yet** (see [residual risks](#known-residual-risks)).
 
 ---
 
-## Les risques résiduels connus
+## Protections in place
 
-On préfère être honnête sur ce qui n'est **pas** encore en place. Aucun de ces points ne touche la confidentialité de ta clé API ni de tes prompts — l'invariant central tient. Mais ils restent à traiter pour atteindre un niveau « entreprise ».
+All the protections below **exist in the code today**.
 
-- **La validation d'URL impose le TLS, pas une liste blanche d'hôtes.** `is_tls_safe` accepte n'importe quelle URL `https://`. Un jeton malveillant ne peut donc pas faire partir tes métadonnées **en clair**, ni viser un service interne en `http://` — mais il pourrait, en théorie, pointer vers un hôte HTTPS arbitraire. Restreindre la destination à notre domaine d'ingestion est un durcissement prévu. (`src/config.rs`)
-- **Pas de limite de connexions concurrentes entrantes.** Le serveur accepte les connexions sans plafond global. Le relais étant lié à `127.0.0.1`, ce n'est exploitable que par un **processus local** (pas depuis le réseau) ; mais un programme local en boucle — ou un outil bogué — pourrait empiler des connexions, consommer de la mémoire et des descripteurs de fichiers, et **amplifier** le trafic vers l'API amont en réutilisant ta clé. Une limite de concurrence globale est prévue. (`src/server/mod.rs`)
-- **Chaîne d'approvisionnement à verrouiller.** Aujourd'hui : le `Cargo.lock` n'est pas figé en build (la CI ne construit pas en `--locked`), il n'y a pas de `cargo-deny`, la version de la toolchain n'est pas épinglée (la CI prend `stable`, sans `rust-toolchain.toml`), et la bibliothèque HTTP utilise encore `native-tls` (le passage à `rustls` pour le binaire de distribution est prévu — c'est noté dans `Cargo.toml`). Il existe déjà un audit des advisories (`cargo-audit`), mais ça ne garantit pas la **reproductibilité** du binaire. Conséquence : le binaire distribué pourrait, en théorie, embarquer des versions de dépendances différentes de celles auditées. Pour un binaire qui voit ta clé API, c'est un chantier à fermer.
-- **`forbid(unsafe_code)` ne couvre que notre crate.** Notre code n'a pas d'`unsafe`, mais les dépendances (`reqwest`/`hyper`, `tokio`, `win32job`…) en contiennent pour le parsing réseau, le TLS et le Job Object. Toute la surface mémoire critique est donc **déléguée** à des bibliothèques éprouvées — c'est le bon arbitrage, mais ce n'est pas « zéro unsafe dans tout l'arbre ».
-- **Le plafond mémoire du lecteur ne borne que le lecteur.** Le garde-fou de 16 Mo (`MAX_BUFFER`) dans `src/usage/` limite le buffer interne du **lecteur de conso**, pas la réponse renvoyée au client. La vraie borne mémoire côté client, c'est le plafond de 128 Mo dans `src/tee.rs`.
-- **Les unités de service Unix n'échappent pas le chemin de l'exécutable.** Le `.plist` (macOS) et l'unité systemd (Linux) interpolent le chemin sans échappement — même classe de problème que le lanceur Windows, mais corrigé seulement côté Windows pour l'instant. Impact réel limité (le chemin vient des dossiers d'installation standards), mais c'est une faille latente. (`src/service/macos.rs`, `src/service/linux.rs`)
-- **Métadonnées perdues sous forte charge (par conception).** L'envoi des mesures passe par une file bornée (1024) avec un seul worker ; si le serveur d'ingestion est lent ou injoignable, la file se remplit et les mesures suivantes sont **abandonnées** (`fail-open`). C'est **voulu** : la mesure ne doit jamais bloquer ni ralentir ta réponse. Ce n'est pas une faille — juste une perte silencieuse de métadonnées dans ce cas, sans aucun impact sur tes outils. (`src/ingest.rs`)
+### Around your API key
 
-> L'état détaillé de ces points (et leur évolution) suit l'audit de sécurité interne ; cette liste sera mise à jour à mesure qu'ils sont traités.
+- **TLS required to upstream.** The upstream URL must be `https://` (or `http://` to localhost only — `localhost`, `127.0.0.1`, `::1` — for dev). Otherwise the relay refuses to start. Your key therefore never travels in the clear over the network. (`src/config.rs`, function `is_tls_safe`, called from `Config::load`)
+- **No redirect following.** The relay **never** follows a redirect itself (`redirect::Policy::none()`). A hostile `3xx` could replay your request — API key included — to another host, because the HTTP library only strips `Authorization`/`Cookie` on a cross-host hop, **not** the `x-api-key` header (Anthropic's auth). The `3xx` response is passed through to the client as-is, which decides what to do. (`src/lib.rs`, function `http_client`)
+- **Never a blind forward.** A request to a host/path the relay doesn't recognize is **rejected** (404), not forwarded. A key is never sent to an upstream we haven't identified. (`src/providers/catalog.rs`, `src/server/handler.rs`, `src/error.rs`)
+- **The key is never logged or returned.** Logs never write sensitive headers or request bodies. The key only ever goes to the upstream. (`src/telemetry.rs`)
+
+### Around the token and the ingestion secret
+
+- **TLS validation of the ingestion URL (anti-plaintext-exfiltration, anti-SSRF over `http://`).** The URL embedded in the token is validated **twice** — once at `aery setup` time before being written to disk, **and** on every config load — with the same TLS requirement as the upstream. An `http://` URL to a remote host (or to a cloud metadata address…) is rejected at write time, and ignored at load time (ingestion is then simply disabled, with a warning logged). (`src/config.rs`, functions `write_ingest` and `Config::load`) — *the restriction is on TLS, not on a host allowlist: see [residual risks](#known-residual-risks).*
+- **Token read outside the command line.** The token doesn't **need** to be typed as an argument (where it would linger in shell history and be visible to other processes). The relay reads it, in priority order, from standard input (`echo <token> | aery setup`), then from the `AERY_TOKEN` variable, and only as a last resort from an argument — in which case it **warns** that the token is now in your shell history. (`src/setup.rs`, function `resolve_token`)
+- **Config file restricted to the owner (Unix).** The `~/.aery/config.toml` file holds the ingestion secret; it's written with `0600` permissions (and the directory with `0700`) on Linux and macOS — readable only by your own account. On Windows, the file inherits your user profile's ACLs. (`src/config.rs`, function `restrict_to_owner`)
+
+### Around robustness (never break your tools, never bring down your machine)
+
+- **Read timeout to upstream.** An **idle** upstream response (headers sent, then nothing) is cut off after 45s, without breaking a long-lived SSE stream that emits regularly. Without this, a frozen connection would tie up a task and a file descriptor indefinitely. (`src/lib.rs`)
+- **Decompression-bomb cap.** The response returned to the client is capped at **128 MB** (`MAX_RESPONSE`). `gzip`/`brotli`/`deflate` decompression is transparent so the usage reader always sees plaintext; this cap prevents a small hostile compressed body from materializing gigabytes in memory. (`src/tee.rs`)
+- **Memory cap on the request body.** An incoming request body is capped at **8 MB** (`MAX_BODY`) — generous for real prompts, but bounded. (`src/forward.rs`)
+- **Saturation instead of overflow.** Token counts read from the response are summed with saturation (`saturating_add`) where needed (output = candidates + reasoning for Gemini): an upstream returning numbers close to the maximum neither crashes the relay (in debug) nor produces a corrupted value (in release). (`src/usage/google.rs`)
+- **Job Object on Windows.** The supervised relay is attached to a "kill on close" Job Object: if the supervisor dies, the child dies with it (no orphaned process). (`win32job`, `src/supervisor.rs`)
+- **Escaped Windows launcher.** The `.vbs` script that starts the relay without a window escapes the executable path (a quote in the path cannot inject code executed at logon). (`src/service/windows.rs`, function `vbs_escape`)
+
+### At the code level
+
+- **`#![forbid(unsafe_code)]`** on the relay crate: no `unsafe` block in our own code. (`src/lib.rs`) — see the caveat in [residual risks](#known-residual-risks).
+- **The config struct doesn't derive `Debug`**: no risk of accidentally printing the secret to a log.
+- **Tests targeting the invariants** (the measurement still gets through even if the client disconnects, routing rejects unknown hosts, install is reversible…) and **clippy `pedantic`** enabled on the crate (`#![warn(clippy::pedantic)]`), with CI treating every clippy warning as an error (`cargo clippy --all-targets -- -D warnings`), run on Linux, macOS, and Windows.
 
 ---
 
-## Signaler une faille
+## What's been audited
 
-Si tu penses avoir trouvé une vulnérabilité, **merci de ne pas ouvrir d'issue publique**. On pratique la divulgation responsable.
+The central invariant — **no sensitive data leaves your machine except numeric metadata** — rests on specific points in the code, all covered by automated tests (`src/…` and `tests/`):
 
-Écris-nous à **security@aery.dev** *(adresse de contact à confirmer)* avec, si possible :
+- the measurement contains only the fields listed above (`src/event.rs`, `src/usage/`);
+- the API key is never logged or returned (`src/telemetry.rs`, `src/forward.rs`);
+- a request to an unknown upstream is rejected rather than forwarded (`tests/` → routing, `src/providers/catalog.rs`);
+- the measurement still gets through even if the client disconnects mid-stream (`src/tee.rs`);
+- a compressed response is properly decompressed and measured without leaking anything (`tests/passthrough.rs`);
+- tool installation is **reversible** and preserves the existing config (`tests/install.rs`).
 
-- une description du problème et de son impact ;
-- les étapes pour le reproduire (ou un exemple minimal) ;
-- la version du relais concernée (`aery --version`, ou le commit) ;
-- ton environnement (OS, outils branchés).
+CI re-runs these tests on all three OSes on every change, and a dependency audit (`cargo-audit` via `rustsec/audit-check`) runs on every PR **and** once a week to catch new RustSec advisories.
 
-Ce qu'on s'engage à faire :
+---
 
-- **accuser réception** de ton signalement rapidement ;
-- te tenir au courant de l'avancement du correctif ;
-- te **créditer** publiquement quand le correctif est publié, si tu le souhaites.
+## Known residual risks
 
-Merci de nous laisser un délai raisonnable pour corriger avant toute divulgation publique. On ne mène **aucune** action en justice contre une recherche de sécurité menée de bonne foi (pas d'accès à des données qui ne t'appartiennent pas, pas de dégradation de service, pas d'exfiltration).
+We'd rather be upfront about what's **not** yet in place. None of these points affect the confidentiality of your API key or your prompts — the central invariant holds. But they still need addressing to reach an "enterprise" bar.
+
+- **URL validation enforces TLS, not a host allowlist.** `is_tls_safe` accepts any `https://` URL. A malicious token therefore can't make your metadata leave **in the clear**, nor target an internal service over `http://` — but it could, in theory, point to an arbitrary HTTPS host. Restricting the destination to our ingestion domain is a planned hardening step. (`src/config.rs`)
+- **No limit on concurrent inbound connections.** The server accepts connections without a global cap. Since the relay is bound to `127.0.0.1`, this is only exploitable by a **local process** (not from the network); but a local program stuck in a loop — or a buggy tool — could pile up connections, consume memory and file descriptors, and **amplify** traffic to the upstream API by reusing your key. A global concurrency limit is planned. (`src/server/mod.rs`)
+- **Supply chain still needs locking down.** Today: `Cargo.lock` isn't pinned at build time (CI doesn't build with `--locked`), there's no `cargo-deny`, the toolchain version isn't pinned (CI uses `stable`, with no `rust-toolchain.toml`), and the HTTP library still uses `native-tls` (switching the distributed binary to `rustls` is planned — noted in `Cargo.toml`). An advisory audit already exists (`cargo-audit`), but that doesn't guarantee binary **reproducibility**. As a result, the distributed binary could, in theory, bundle different dependency versions than the ones that were audited. For a binary that sees your API key, this is a gap worth closing.
+- **`forbid(unsafe_code)` only covers our crate.** Our code has no `unsafe`, but dependencies (`reqwest`/`hyper`, `tokio`, `win32job`…) do, for network parsing, TLS, and the Job Object. All the critical memory-handling surface is therefore **delegated** to well-established libraries — that's the right tradeoff, but it's not "zero unsafe in the whole dependency tree."
+- **The reader's memory cap only bounds the reader.** The 16 MB safeguard (`MAX_BUFFER`) in `src/usage/` limits the **usage reader's** internal buffer, not the response returned to the client. The real client-facing memory bound is the 128 MB cap in `src/tee.rs`.
+- **Unix service units don't escape the executable path.** The `.plist` (macOS) and the systemd unit (Linux) interpolate the path without escaping — the same class of issue as the Windows launcher, but fixed only on the Windows side so far. Real-world impact is limited (the path comes from standard install directories), but it's a latent gap. (`src/service/macos.rs`, `src/service/linux.rs`)
+- **Metadata dropped under heavy load (by design).** Measurements are sent through a bounded queue (1024) with a single worker; if the ingestion server is slow or unreachable, the queue fills up and subsequent measurements are **dropped** (`fail-open`). This is **intentional**: measurement must never block or slow down your response. It's not a flaw — just a silent metadata loss in that case, with zero impact on your tools. (`src/ingest.rs`)
+
+> The detailed status of these points (and how they evolve) follows our internal security audit; this list will be updated as they're addressed.
+
+---
+
+## Reporting a vulnerability
+
+If you think you've found a vulnerability, **please don't open a public issue**. We follow responsible disclosure.
+
+Email us at **security@aery.dev** *(contact address to be confirmed)* with, if possible:
+
+- a description of the issue and its impact;
+- steps to reproduce it (or a minimal example);
+- the affected relay version (`aery --version`, or the commit);
+- your environment (OS, tools connected).
+
+What we commit to:
+
+- **acknowledging receipt** of your report promptly;
+- keeping you updated on the fix's progress;
+- **crediting** you publicly once the fix ships, if you'd like.
+
+Please give us a reasonable amount of time to fix the issue before any public disclosure. We will **never** pursue legal action against good-faith security research (no access to data that isn't yours, no service degradation, no exfiltration).

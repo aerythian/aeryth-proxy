@@ -1,4 +1,4 @@
-//! Démarrage auto macOS via un LaunchAgent (`~/Library/LaunchAgents`), chargé à l'ouverture de session.
+//! macOS auto-start via a LaunchAgent (`~/Library/LaunchAgents`), loaded at login.
 
 use super::{current_exe, run, ServiceManager, ServiceStatus};
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ impl ServiceManager for LaunchAgent {
         let exe = current_exe()?;
         let path = Self::plist_path();
         if dry_run {
-            return Ok(format!("écrit {} + launchctl load", path.display()));
+            return Ok(format!("write {} + launchctl load", path.display()));
         }
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -47,20 +47,17 @@ impl ServiceManager for LaunchAgent {
         }
         std::fs::write(&path, plist)?;
         run("launchctl", &["load", "-w", &path.to_string_lossy()])?;
-        Ok(format!("LaunchAgent '{LABEL}' installé"))
+        Ok(format!("LaunchAgent '{LABEL}' installed"))
     }
 
     fn uninstall(&self, dry_run: bool) -> anyhow::Result<String> {
         let path = Self::plist_path();
         if dry_run {
-            return Ok(format!(
-                "launchctl unload + suppression de {}",
-                path.display()
-            ));
+            return Ok(format!("launchctl unload + remove {}", path.display()));
         }
         let _ = run("launchctl", &["unload", "-w", &path.to_string_lossy()]);
         std::fs::remove_file(&path).ok();
-        Ok(format!("LaunchAgent '{LABEL}' supprimé"))
+        Ok(format!("LaunchAgent '{LABEL}' removed"))
     }
 
     fn status(&self) -> anyhow::Result<ServiceStatus> {

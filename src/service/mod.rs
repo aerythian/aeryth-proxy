@@ -1,9 +1,9 @@
-//! Démarrage automatique du relais à l'ouverture de session — façon « service ».
+//! Automatic relay startup at login — "service" style.
 //!
-//! Implémentation par OS (Strategy) : tâche planifiée (Windows), `LaunchAgent` (macOS),
-//! service utilisateur systemd (Linux). Volontairement au niveau **utilisateur** (pas SYSTEM) :
-//! le relais sert les outils locaux de l'utilisateur et lit SA config — il doit donc tourner
-//! en son nom, à l'ouverture de sa session.
+//! Per-OS implementation (Strategy pattern): Scheduled Task (Windows), `LaunchAgent` (macOS),
+//! systemd user service (Linux). Deliberately scoped to the **user** level (not SYSTEM):
+//! the relay serves the user's local tools and reads THEIR config — it therefore needs to run
+//! as them, at the start of their session.
 
 use anyhow::Context;
 
@@ -19,16 +19,16 @@ pub enum ServiceStatus {
     NotInstalled,
 }
 
-/// Gère l'enregistrement du démarrage auto pour l'OS courant.
+/// Manages auto-start registration for the current OS.
 pub trait ServiceManager {
-    /// Nom humain du mécanisme utilisé (tâche planifiée, `LaunchAgent`, service systemd…).
+    /// Human-readable name of the mechanism used (Scheduled Task, `LaunchAgent`, systemd service…).
     fn mechanism(&self) -> &'static str;
     fn install(&self, dry_run: bool) -> anyhow::Result<String>;
     fn uninstall(&self, dry_run: bool) -> anyhow::Result<String>;
     fn status(&self) -> anyhow::Result<ServiceStatus>;
 }
 
-/// Le gestionnaire adapté à l'OS courant.
+/// The manager suited to the current OS.
 pub fn manager() -> Box<dyn ServiceManager> {
     #[cfg(windows)]
     {
@@ -44,16 +44,14 @@ pub fn manager() -> Box<dyn ServiceManager> {
     }
 }
 
-// --- handlers appelés par le CLI ---
+// --- handlers invoked by the CLI ---
 
 pub fn install(dry_run: bool) -> anyhow::Result<()> {
     let m = manager();
     let summary = m.install(dry_run)?;
     println!("{}{summary}", if dry_run { "[dry-run] " } else { "✓ " });
     if !dry_run {
-        println!(
-            "Le relais démarrera à l'ouverture de session. Pour le lancer maintenant : aery run"
-        );
+        println!("The relay will start at login. To launch it now: aery run");
     }
     Ok(())
 }
@@ -67,30 +65,30 @@ pub fn uninstall(dry_run: bool) -> anyhow::Result<()> {
 pub fn print_status() -> anyhow::Result<()> {
     let m = manager();
     match m.status()? {
-        ServiceStatus::Installed => println!("Démarrage auto : ACTIVÉ (via {})", m.mechanism()),
-        ServiceStatus::NotInstalled => println!("Démarrage auto : désactivé"),
+        ServiceStatus::Installed => println!("Auto-start: ENABLED (via {})", m.mechanism()),
+        ServiceStatus::NotInstalled => println!("Auto-start: disabled"),
     }
     Ok(())
 }
 
-// --- helpers partagés par les implémentations OS ---
+// --- helpers shared by the OS implementations ---
 
-/// Exécute une commande système ; erreur lisible en cas d'échec.
+/// Runs a system command; produces a readable error on failure.
 pub(crate) fn run(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
     let out = std::process::Command::new(cmd)
         .args(args)
         .output()
-        .with_context(|| format!("exécution de `{cmd}`"))?;
+        .with_context(|| format!("running `{cmd}`"))?;
     if !out.status.success() {
         anyhow::bail!(
-            "`{cmd}` a échoué : {}",
+            "`{cmd}` failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
     Ok(())
 }
 
-/// Chemin de l'exécutable courant (à enregistrer au démarrage).
+/// Path to the current executable (to register for startup).
 pub(crate) fn current_exe() -> anyhow::Result<std::path::PathBuf> {
-    std::env::current_exe().context("localisation de l'exécutable du relais")
+    std::env::current_exe().context("locating the relay executable")
 }

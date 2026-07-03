@@ -1,12 +1,12 @@
-//! Fournisseur `OpenAI`. Reconnaît les requêtes Chat Completions et Responses, et fabrique le
-//! lecteur `OpenAI`. La base amont est codée en dur (`https://api.openai.com`) : contrairement à
-//! Anthropic (amont par défaut du relais, surchargeable en dev), `OpenAI` est ici un amont fixe.
+//! `OpenAI` provider. Recognizes Chat Completions and Responses requests, and builds the
+//! `OpenAI` parser. The upstream base is hardcoded (`https://api.openai.com`): unlike
+//! Anthropic (the relay's default upstream, overridable in dev), `OpenAI` is a fixed upstream here.
 
 use super::Provider;
 use crate::usage::openai::OpenAiParser;
 use crate::usage::UsageParser;
 
-/// Base de l'API `OpenAI` (auth côté client : en-tête `Authorization: Bearer …`).
+/// `OpenAI` API base (client-side auth: `Authorization: Bearer …` header).
 const UPSTREAM_BASE: &str = "https://api.openai.com";
 
 #[derive(Default)]
@@ -45,31 +45,31 @@ mod tests {
     use crate::providers::Provider;
 
     #[test]
-    fn reconnait_chat_completions() {
+    fn matches_chat_completions() {
         let p = OpenAi::new();
         assert!(p.matches("127.0.0.1:8080", "/v1/chat/completions"));
     }
 
     #[test]
-    fn reconnait_responses() {
+    fn matches_responses() {
         let p = OpenAi::new();
         assert!(p.matches("127.0.0.1:8080", "/v1/responses"));
     }
 
     #[test]
-    fn reconnait_par_hote() {
+    fn matches_by_host() {
         let p = OpenAi::new();
-        assert!(p.matches("api.openai.com", "/quelconque"));
+        assert!(p.matches("api.openai.com", "/whatever"));
     }
 
     #[test]
-    fn ignore_les_autres() {
+    fn ignores_other_providers() {
         let p = OpenAi::new();
         assert!(!p.matches("api.anthropic.com", "/v1/messages"));
     }
 
     #[test]
-    fn url_amont_complete() {
+    fn builds_full_upstream_url() {
         let p = OpenAi::new();
         assert_eq!(
             p.upstream_url("/v1/chat/completions"),

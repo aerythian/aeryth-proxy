@@ -1,11 +1,11 @@
-//! Démarrage auto Windows via la clé de Registre « Run » de l'utilisateur courant (HKCU).
-//! Mécanisme standard, **sans élévation** (on n'écrit que dans SON propre Registre), déclenché
-//! à chaque ouverture de session. (Une tâche planifiée `ONLOGON` exigerait souvent l'admin.)
+//! Windows auto-start via the current user's Registry "Run" key (HKCU).
+//! Standard mechanism, **no elevation required** (we only write to OUR OWN Registry hive),
+//! triggered on every logon. (A scheduled `ONLOGON` task would often require admin rights.)
 //!
-//! Subtilité : `aery-proxy` est un binaire **console**, donc le lancer directement ouvrirait une
-//! fenêtre de terminal à chaque ouverture de session. Pour tourner « comme un service » (invisible),
-//! la clé Run pointe sur `wscript.exe` — un hôte **sans console** — qui exécute un petit script
-//! `.vbs` lançant le relais avec le style de fenêtre 0 (caché). Aucune fenêtre, aucun flash, sans admin.
+//! Subtlety: `aery-proxy` is a **console** binary, so launching it directly would pop up a
+//! terminal window on every logon. To run "like a service" (invisibly), the Run key points to
+//! `wscript.exe` — a **console-less** host — which executes a small `.vbs` script that launches
+//! the relay with window style 0 (hidden). No window, no flash, no admin required.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ pub struct RunKey;
 
 impl ServiceManager for RunKey {
     fn mechanism(&self) -> &'static str {
-        "clé de démarrage utilisateur (HKCU\\…\\Run, sans fenêtre, relance auto)"
+        "user startup key (HKCU\\…\\Run, no window, auto-relaunch)"
     }
 
     fn install(&self, dry_run: bool) -> anyhow::Result<String> {
@@ -32,7 +32,7 @@ impl ServiceManager for RunKey {
         ];
         if dry_run {
             return Ok(format!(
-                "écrit {} (lanceur sans fenêtre) + reg {}",
+                "write {} (windowless launcher) + reg {}",
                 vbs.display(),
                 args.join(" ")
             ));
@@ -40,7 +40,7 @@ impl ServiceManager for RunKey {
         write_launcher(&vbs, &exe)?;
         run("reg", &args)?;
         Ok(format!(
-            "entrée de démarrage '{VALUE}' ajoutée (ouverture de session, sans fenêtre)"
+            "startup entry '{VALUE}' added (runs on logon, no window)"
         ))
     }
 
@@ -49,14 +49,14 @@ impl ServiceManager for RunKey {
         let args = ["delete", RUN_KEY, "/v", VALUE, "/f"];
         if dry_run {
             return Ok(format!(
-                "reg {} + suppression de {}",
+                "reg {} + remove {}",
                 args.join(" "),
                 vbs.display()
             ));
         }
         run("reg", &args)?;
-        std::fs::remove_file(&vbs).ok(); // le lanceur disparaît avec l'entrée de démarrage
-        Ok(format!("entrée de démarrage '{VALUE}' supprimée"))
+        std::fs::remove_file(&vbs).ok(); // the launcher is removed along with the startup entry
+        Ok(format!("startup entry '{VALUE}' removed"))
     }
 
     fn status(&self) -> anyhow::Result<ServiceStatus> {
@@ -72,7 +72,7 @@ impl ServiceManager for RunKey {
     }
 }
 
-/// Le lanceur sans fenêtre vit à côté de la config : `~/.aery/launch-hidden.vbs`.
+/// The windowless launcher lives next to the config file: `~/.aery/launch-hidden.vbs`.
 fn launcher_path() -> PathBuf {
     crate::config::config_path()
         .parent()
@@ -81,25 +81,26 @@ fn launcher_path() -> PathBuf {
         .join("launch-hidden.vbs")
 }
 
-/// Écrit le script `VBScript` qui lance le relais (sous supervision) SANS fenêtre.
+/// Writes the `VBScript` that launches the relay (under supervision) WITHOUT a window.
 ///
-/// `WScript.Shell.Run(cmd, 0, False)` : le `0` = style de fenêtre caché (la console de l'exe
-/// est créée masquée, donc aucun flash), le `False` = ne pas attendre la fin. Comme c'est
-/// `wscript.exe` (hôte sans console) qui exécute ce script, rien n'apparaît à l'écran.
+/// `WScript.Shell.Run(cmd, 0, False)`: the `0` is the hidden window style (the exe's console
+/// is created hidden, so there's no flash), and `False` means don't wait for it to finish.
+/// Since `wscript.exe` (a console-less host) is what executes this script, nothing appears
+/// on screen.
 fn write_launcher(path: &Path, exe: &Path) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).context("création du dossier ~/.aery")?;
+        std::fs::create_dir_all(dir).context("failed to create the ~/.aery directory")?;
     }
-    // Dans une chaîne VBScript, un guillemet littéral s'écrit `""`. On ÉCHAPPE le chemin de l'exe
-    // (sinon un `"` dans le chemin casserait la chaîne et injecterait du VBScript exécuté au login).
+    // In a VBScript string, a literal quote is written as `""`. We ESCAPE the exe path
+    // (otherwise a `"` in the path would break the string and inject VBScript that runs at logon).
     let exe = vbs_escape(&exe.display().to_string());
     let script =
         format!("CreateObject(\"WScript.Shell\").Run \"\"\"{exe}\"\" supervise\", 0, False\r\n");
-    std::fs::write(path, script).context("écriture du lanceur sans fenêtre")?;
+    std::fs::write(path, script).context("failed to write the windowless launcher")?;
     Ok(())
 }
 
-/// Échappe une chaîne pour un littéral `VBScript` entre guillemets : chaque `"` devient `""`.
+/// Escapes a string for a quoted `VBScript` literal: each `"` becomes `""`.
 fn vbs_escape(s: &str) -> String {
     s.replace('"', "\"\"")
 }
@@ -109,9 +110,9 @@ mod tests {
     use super::vbs_escape;
 
     #[test]
-    fn echappe_les_guillemets_du_chemin() {
+    fn escapes_quotes_in_path() {
         assert_eq!(vbs_escape(r"C:\Users\x\aery.exe"), r"C:\Users\x\aery.exe");
-        // un chemin (forgé) contenant un guillemet est neutralisé (doublé), pas d'injection
+        // a (crafted) path containing a quote is neutralized (doubled up), not injected
         assert_eq!(vbs_escape("C:\\x\".exe"), "C:\\x\"\".exe");
     }
 }

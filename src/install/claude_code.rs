@@ -1,5 +1,5 @@
-//! Adaptateur Claude Code : branche via `env.ANTHROPIC_BASE_URL` dans `~/.claude/settings.json`.
-//! C'est le mécanisme natif de Claude Code (bloc `env` des réglages) — propre et réversible.
+//! Claude Code adapter: wires the relay via `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`.
+//! This is Claude Code's native mechanism (the settings `env` block) — clean and reversible.
 
 use super::state::{self, Recorded};
 use super::{which, write_json, Change, Tool, Wired};
@@ -22,14 +22,14 @@ impl ClaudeCode {
         self.home.join(".claude").join("settings.json")
     }
 
-    /// Lit les réglages (objet vide si le fichier n'existe pas ou est illisible).
+    /// Reads the settings (an empty object if the file doesn't exist or can't be read).
     fn read(&self) -> anyhow::Result<Map<String, Value>> {
         let path = self.settings_path();
         if !path.exists() {
             return Ok(Map::new());
         }
         let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("lecture {}", path.display()))?;
+            .with_context(|| format!("reading {}", path.display()))?;
         Ok(serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|v| v.as_object().cloned())
@@ -68,13 +68,13 @@ impl Tool for ClaudeCode {
 
     fn install(&self, relay_url: &str, dry_run: bool) -> anyhow::Result<Change> {
         let summary = format!(
-            "{ENV_KEY}={relay_url} dans {}",
+            "{ENV_KEY}={relay_url} in {}",
             self.settings_path().display()
         );
         if dry_run {
             return Ok(Change { summary });
         }
-        // sauvegarde de la valeur précédente, pour un uninstall exact
+        // save the previous value so uninstall can restore it exactly
         state::record(&self.home, self.id(), ENV_KEY, self.base_url().as_deref())?;
 
         let mut settings = self.read()?;
@@ -89,7 +89,7 @@ impl Tool for ClaudeCode {
     }
 
     fn uninstall(&self, dry_run: bool) -> anyhow::Result<Change> {
-        let summary = format!("retire {ENV_KEY} de {}", self.settings_path().display());
+        let summary = format!("removes {ENV_KEY} from {}", self.settings_path().display());
         if dry_run {
             return Ok(Change { summary });
         }

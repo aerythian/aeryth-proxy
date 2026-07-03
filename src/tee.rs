@@ -1,8 +1,10 @@
-//! Duplication du flux de réponse. Renvoie chaque morceau au client TOUT en donnant une
-//! copie au lecteur de conso. Le `tee` ignore le sens des octets ; c'est `usage` qui lit.
+//! Duplicates the response stream. Forwards each chunk to the client WHILE also
+//! feeding a copy to the usage reader. The `tee` doesn't care about the meaning of the
+//! bytes — that's `usage`'s job to interpret.
 //!
-//! La mesure est remise au callback (fourni par le handler) **au plus une fois** : à la fin
-//! normale du flux, ou — pour ne rien perdre — au `Drop` si le client coupe avant la fin.
+//! The measurement is handed to the callback (supplied by the handler) **at most once**:
+//! either at the normal end of the stream, or — so nothing is lost — on `Drop` if the
+//! client disconnects before the stream finishes.
 
 use crate::usage::{Usage, UsageParser};
 use axum::body::Body;
@@ -13,27 +15,30 @@ use futures::Stream;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// Ce que le `tee` fait de la mesure une fois le flux fini (logguer, envoyer au serveur…).
-/// Défini par le handler ; le `tee` ne sait pas ce qu'il y a dedans.
+/// What the `tee` does with the measurement once the stream ends (log it, send it to the
+/// server, etc.). Defined by the handler; the `tee` has no idea what's inside it.
 type OnUsage = Box<dyn FnOnce(Usage) + Send>;
 
-/// Plafond de la réponse renvoyée au client (anti-bombe de décompression) : reqwest décompresse
-/// gzip/brotli en flux, on coupe au-delà pour ne pas matérialiser des Go depuis un corps minuscule.
+/// Cap on the response forwarded to the client (decompression-bomb guard): reqwest
+/// decompresses gzip/brotli on the fly, so we cut off beyond this point to avoid
+/// materializing gigabytes from a tiny upstream body.
 const MAX_RESPONSE: usize = 128 * 1024 * 1024;
 
-/// Le flux amont, instrumenté : à chaque morceau on nourrit le lecteur ; à la fin, le callback.
+/// The instrumented upstream stream: each chunk feeds the reader; at the end, the callback fires.
 struct TeeStream {
     inner: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     parser: Box<dyn UsageParser>,
     on_usage: Option<OnUsage>,
-    /// Octets déjà renvoyés au client — pour borner une réponse géante (bombe de décompression).
+    /// Bytes already forwarded to the client — used to cap an oversized response
+    /// (decompression bomb).
     sent: usize,
 }
 
 impl TeeStream {
-    /// Remet la mesure au callback — **au plus une fois** (le callback est consommé via `take`).
-    /// Appelé à la fin du flux ET au `Drop` : si le client coupe en plein milieu, la mesure
-    /// déjà lue (p. ex. les tokens d'entrée vus dans `message_start`) n'est pas perdue.
+    /// Hands the measurement to the callback — **at most once** (the callback is consumed
+    /// via `take`). Called both at the end of the stream AND on `Drop`: if the client
+    /// disconnects midway, the measurement already read (e.g. input tokens seen in
+    /// `message_start`) is not lost.
     fn flush(&mut self) {
         let Some(cb) = self.on_usage.take() else {
             return;
@@ -41,7 +46,7 @@ impl TeeStream {
         if let Some(u) = self.parser.usage() {
             cb(u);
         } else {
-            tracing::debug!("pas de conso lisible dans la réponse");
+            tracing::debug!("no readable usage data in the response");
         }
     }
 }
@@ -53,14 +58,15 @@ impl Stream for TeeStream {
         let this = self.get_mut();
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
-                // Lecture passive : ne peut pas casser ni retarder le morceau renvoyé au client.
+                // Passive read: cannot break or delay the chunk forwarded to the client.
                 this.parser.feed(&bytes);
                 this.sent = this.sent.saturating_add(bytes.len());
                 if this.sent > MAX_RESPONSE {
-                    // Réponse anormalement grosse (probable bombe de décompression d'un amont
-                    // hostile) : on coupe le flux et on remonte la mesure lue jusque-là.
+                    // Abnormally large response (likely a decompression bomb from a
+                    // hostile upstream): cut the stream and surface the measurement
+                    // read so far.
                     tracing::warn!(
-                        "réponse amont > {} Mo — flux coupé (anti-bombe de décompression)",
+                        "upstream response > {} MB — stream cut off (decompression-bomb guard)",
                         MAX_RESPONSE / (1024 * 1024)
                     );
                     this.flush();
@@ -80,13 +86,13 @@ impl Stream for TeeStream {
 
 impl Drop for TeeStream {
     fn drop(&mut self) {
-        // Filet de sécurité : si le flux n'a pas été lu jusqu'au bout (client déconnecté),
-        // on remonte quand même la mesure. No-op si `flush` a déjà eu lieu en fin de flux.
+        // Safety net: if the stream wasn't read to completion (client disconnected),
+        // still surface the measurement. No-op if `flush` already ran at end of stream.
         self.flush();
     }
 }
 
-/// Renvoie la réponse amont au client, en lisant la conso au passage.
+/// Forwards the upstream response to the client, reading the usage data along the way.
 pub fn relay_stream(
     upstream: reqwest::Response,
     parser: Box<dyn UsageParser>,
@@ -108,7 +114,7 @@ pub fn relay_stream(
     let out = response.headers_mut();
     for (name, value) in &headers {
         if is_hop_by_hop(name) {
-            continue; // axum recalcule transfer-encoding / content-length
+            continue; // axum recomputes transfer-encoding / content-length
         }
         out.insert(name.clone(), value.clone());
     }
@@ -130,9 +136,10 @@ mod tests {
     use futures::StreamExt;
     use std::sync::{Arc, Mutex};
 
-    /// Le client lit un morceau puis coupe (drop) avant la fin → la mesure doit quand même remonter.
+    /// The client reads one chunk then disconnects (drop) before the end → the measurement
+    /// must still be surfaced.
     #[tokio::test]
-    async fn la_mesure_remonte_meme_si_le_client_coupe() {
+    async fn usage_is_flushed_even_when_client_disconnects() {
         let sse = b"event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n"
             .to_vec();
@@ -147,13 +154,13 @@ data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"inpu
             sent: 0,
         };
 
-        // on lit UN morceau (le client a reçu des données) puis on coupe sans aller jusqu'au bout
+        // read ONE chunk (the client received data) then disconnect without reaching the end
         let _ = tee.next().await;
         drop(tee);
 
         let got = captured.lock().unwrap().clone();
         assert_eq!(
-            got.expect("la mesure doit être remontée au drop").tokens_in,
+            got.expect("usage should be flushed on drop").tokens_in,
             Some(7)
         );
     }

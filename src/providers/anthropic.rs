@@ -1,11 +1,11 @@
-//! Fournisseur Anthropic (Claude). Reconnaît les requêtes Messages et fabrique le lecteur Anthropic.
+//! Anthropic (Claude) provider. Recognizes Messages API requests and builds the Anthropic usage parser.
 
 use super::Provider;
 use crate::usage::anthropic::AnthropicParser;
 use crate::usage::UsageParser;
 
 pub struct Anthropic {
-    /// Base amont, configurable (défaut `https://api.anthropic.com`, surchargée en dev par `AERY_UPSTREAM`).
+    /// Upstream base URL, configurable (defaults to `https://api.anthropic.com`, overridden in dev via `AERY_UPSTREAM`).
     base: String,
 }
 

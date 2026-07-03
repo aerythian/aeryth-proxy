@@ -1,6 +1,7 @@
-//! Test d'intégration du chemin complet : une requête traverse le relais (vers un faux
-//! upstream), la réponse passe intacte au client, et la mesure est lue puis livrée à
-//! l'ingestion (faux serveur) via la file + worker. Aucun réseau externe, aucune clé.
+//! Integration test for the full path: a request goes through the relay (to a fake
+//! upstream), the response passes through to the client unchanged, and the usage
+//! metric is parsed and delivered to ingestion (fake server) via the queue + worker.
+//! No external network calls, no API keys required.
 
 use aery_proxy::config::Config;
 use aery_proxy::{build_router, AppState};
@@ -30,7 +31,7 @@ data: {\"type\":\"message_stop\"}\n\
 
 type Captured = Arc<Mutex<Option<Value>>>;
 
-/// Faux upstream qui renvoie un flux SSE Anthropic avec usage.
+/// Fake upstream that returns an Anthropic SSE stream with usage data.
 async fn spawn_sse_upstream() -> String {
     async fn sse() -> Response {
         Response::builder()
@@ -45,7 +46,7 @@ async fn spawn_sse_upstream() -> String {
     format!("http://{addr}")
 }
 
-/// Faux serveur d'ingestion qui capture le dernier event reçu.
+/// Fake ingestion server that captures the last event it received.
 async fn spawn_capturing_ingest() -> (String, Captured) {
     let captured: Captured = Arc::new(Mutex::new(None));
     let app = Router::new()
@@ -65,14 +66,14 @@ async fn spawn_capturing_ingest() -> (String, Captured) {
     (format!("http://{addr}"), captured)
 }
 
-/// Compresse en gzip (pour simuler un amont/CDN qui renvoie `content-encoding: gzip`).
+/// Gzip-compresses the payload (to simulate an upstream/CDN that returns `content-encoding: gzip`).
 fn gzip(data: &[u8]) -> Vec<u8> {
     let mut e = GzEncoder::new(Vec::new(), Compression::default());
     e.write_all(data).unwrap();
     e.finish().unwrap()
 }
 
-/// Faux upstream qui renvoie le même SSE mais **compressé en gzip**.
+/// Fake upstream that returns the same SSE payload but **gzip-compressed**.
 async fn spawn_gzip_sse_upstream() -> String {
     async fn sse() -> Response {
         Response::builder()
@@ -89,7 +90,7 @@ async fn spawn_gzip_sse_upstream() -> String {
 }
 
 #[tokio::test]
-async fn la_requete_traverse_le_relais_et_la_mesure_est_livree() {
+async fn request_passes_through_relay_and_usage_is_delivered() {
     let upstream = spawn_sse_upstream().await;
     let (ingest_base, captured) = spawn_capturing_ingest().await;
 
@@ -111,16 +112,16 @@ async fn la_requete_traverse_le_relais_et_la_mesure_est_livree() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // La réponse passe intacte (le client voit le SSE de l'upstream).
+    // The response passes through unchanged (the client sees the upstream's SSE).
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     assert!(
         String::from_utf8_lossy(&bytes).contains("message_start"),
-        "le SSE doit être relayé intact au client"
+        "the SSE stream must be relayed to the client unchanged"
     );
 
-    // La mesure a été lue et livrée à l'ingestion (file → worker → POST).
+    // The usage metric was parsed and delivered to ingestion (queue -> worker -> POST).
     let mut got = None;
     for _ in 0..50 {
         if let Some(b) = captured.lock().unwrap().clone() {
@@ -129,7 +130,7 @@ async fn la_requete_traverse_le_relais_et_la_mesure_est_livree() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let body = got.expect("l'event doit arriver à l'ingestion");
+    let body = got.expect("the event should arrive at the ingestion server");
     assert_eq!(body.get("tokensIn").and_then(Value::as_u64), Some(42));
     assert_eq!(body.get("tokensOut").and_then(Value::as_u64), Some(17));
     assert_eq!(body.get("cacheRead").and_then(Value::as_u64), Some(10));
@@ -144,7 +145,7 @@ async fn la_requete_traverse_le_relais_et_la_mesure_est_livree() {
 }
 
 #[tokio::test]
-async fn une_reponse_compressee_est_decompressee_et_mesuree() {
+async fn compressed_response_is_decompressed_and_measured() {
     let upstream = spawn_gzip_sse_upstream().await;
     let (ingest_base, captured) = spawn_capturing_ingest().await;
 
@@ -166,16 +167,16 @@ async fn une_reponse_compressee_est_decompressee_et_mesuree() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Le client reçoit le SSE DÉCOMPRESSÉ (reqwest a décodé le gzip de l'amont).
+    // The client receives the DECOMPRESSED SSE stream (reqwest decoded the upstream's gzip).
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     assert!(
         String::from_utf8_lossy(&bytes).contains("message_start"),
-        "le client doit recevoir du SSE en clair, pas du gzip"
+        "the client must receive plain SSE, not gzip"
     );
 
-    // La mesure a bien été lue (le parser a vu du clair, pas des octets gzip).
+    // The usage metric was parsed correctly (the parser saw plaintext, not gzip bytes).
     let mut got = None;
     for _ in 0..50 {
         if let Some(b) = captured.lock().unwrap().clone() {
@@ -184,7 +185,7 @@ async fn une_reponse_compressee_est_decompressee_et_mesuree() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let body = got.expect("l'event doit arriver malgré la compression");
+    let body = got.expect("the event should arrive despite the compression");
     assert_eq!(body.get("tokensIn").and_then(Value::as_u64), Some(42));
     assert_eq!(body.get("tokensOut").and_then(Value::as_u64), Some(17));
 }

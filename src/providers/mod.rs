@@ -1,24 +1,24 @@
-//! Les fournisseurs d'IA derrière une interface commune — **pattern Strategy**.
-//! Chaque fournisseur sait : reconnaître ses requêtes, son amont, et fabriquer son lecteur
-//! de conso. Ajouter une IA = un fichier `providers/<x>.rs` + une ligne au `Catalog` ; rien
-//! d'autre ne change (principe ouvert/fermé).
+//! AI providers behind a common interface — **Strategy pattern**.
+//! Each provider knows how to: recognize its own requests, its upstream, and build its
+//! usage parser. Adding a new provider means one `providers/<x>.rs` file plus one line
+//! in the `Catalog`; nothing else changes (open/closed principle).
 
 use crate::usage::UsageParser;
 
 pub trait Provider: Send + Sync {
-    /// Identifiant court ("anthropic", "openai", …).
+    /// Short identifier ("anthropic", "openai", …).
     fn id(&self) -> &'static str;
 
-    /// Cette requête est-elle pour ce fournisseur ? (routage par hôte/chemin)
+    /// Is this request meant for this provider? (host/path-based routing)
     fn matches(&self, host: &str, path: &str) -> bool;
 
-    /// Base de l'API amont (ex. "<https://api.anthropic.com>").
+    /// Upstream API base (e.g. "<https://api.anthropic.com>").
     fn upstream_base(&self) -> &str;
 
-    /// Fabrique un lecteur de conso neuf pour une réponse — **pattern Factory Method**.
+    /// Builds a fresh usage parser for a response — **Factory Method pattern**.
     fn new_parser(&self) -> Box<dyn UsageParser>;
 
-    /// URL amont complète = base + chemin de la requête. (méthode fournie, commune à tous)
+    /// Full upstream URL = base + request path. (provided method, shared by all)
     fn upstream_url(&self, path: &str) -> String {
         format!("{}{}", self.upstream_base().trim_end_matches('/'), path)
     }

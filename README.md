@@ -1,145 +1,145 @@
 # aery-proxy
 
-Le **relais** d'Aery (édition open source). C'est un petit programme qui tourne **sur ta machine**.
-Il se place entre tes outils IA (Claude Code, Codex, OpenAI, Gemini) et les vrais fournisseurs,
-**mesure ce que tu consommes** (nombre de tokens, modèle, fournisseur) et envoie ces chiffres à ton
-tableau de bord. Il **ne lit jamais le contenu de tes prompts** : il ne mesure que des métadonnées.
+Aery's **relay** (open source edition). A small program that runs **on your machine**.
+It sits between your AI tools (Claude Code, Codex, OpenAI, Gemini) and the real providers,
+**measures what you consume** (token counts, model, provider) and sends those numbers to your
+dashboard. It **never reads the content of your prompts** — it only measures metadata.
 
-> Conception détaillée : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> Detailed design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Ce qu'il promet sur ta vie privée
+## Privacy guarantees
 
-Trois garanties, et elles sont dans le code :
+Three guarantees, and they're backed by the code:
 
-- **Métadonnées seulement, jamais le contenu.** Le relais recopie ta requête vers le fournisseur
-  telle quelle, sans la lire. Ce qu'il regarde au passage, c'est uniquement le **décompte de tokens**
-  renvoyé par le fournisseur (entrée, sortie, cache), le **modèle** et le **fournisseur**. Le texte de
-  tes prompts et les réponses ne sont **jamais** extraits ni envoyés au tableau de bord.
-- **Ta clé API ne fuit pas.** Le relais refuse d'envoyer ta clé ailleurs que vers un amont en
-  `https` (le `http` n'est toléré que vers `localhost`, pour le développement) — sinon il s'arrête au
-  démarrage. Il ne suit jamais de redirection lui-même, et il rejette toute requête dont il ne
-  reconnaît pas le fournisseur — pas de renvoi à l'aveugle vers un amont inconnu.
-- **Aucun secret dans les logs.** Les en-têtes d'authentification (`Authorization`, `x-api-key`) et le
-  corps des requêtes ne sont **jamais** écrits dans les journaux : on ne logge que le fournisseur, le
-  modèle et les compteurs de tokens.
+- **Metadata only, never content.** The relay forwards your request to the provider as-is,
+  without reading it. The only thing it looks at along the way is the **token count** returned
+  by the provider (input, output, cache), the **model**, and the **provider**. The text of your
+  prompts and responses is **never** extracted or sent to the dashboard.
+- **Your API key never leaks.** The relay refuses to send your key anywhere except an upstream
+  over `https` (`http` is only tolerated toward `localhost`, for development) — otherwise it
+  refuses to start. It never follows redirects itself, and it rejects any request whose provider
+  it doesn't recognize — no blind forwarding to an unknown upstream.
+- **No secrets in the logs.** Authentication headers (`Authorization`, `x-api-key`) and request
+  bodies are **never** written to the logs: only the provider, model, and token counters are logged.
 
 ## Installation
 
-Pré-requis : [Rust](https://rustup.rs).
+Prerequisite: [Rust](https://rustup.rs).
 
 ```bash
-# Compiler le binaire (il s'appelle `aery`) :
-cargo build --release          # binaire : target/release/aery
+# Build the binary (it's called `aery`):
+cargo build --release          # binary: target/release/aery
 
-# …ou l'installer dans ton PATH :
-cargo install --path .         # pose la commande `aery`
+# …or install it into your PATH:
+cargo install --path .         # installs the `aery` command
 ```
 
-> Le paquet s'appelle `aery-proxy` mais le binaire s'appelle **`aery`** (c'est la commande que tu
-> tapes partout dans cette doc).
+> The package is called `aery-proxy` but the binary is called **`aery`** (that's the command you
+> use throughout this doc).
 
-## Démarrer en une commande
+## Get started in one command
 
-Une fois `aery` installé, tu n'as besoin que de **la clé de ton tableau de bord** (elle commence par
-`aery_`). Cette seule commande écrit la config, branche les outils IA détectés, active le démarrage
-automatique et lance le relais :
+Once `aery` is installed, all you need is **your dashboard key** (it starts with
+`aery_`). This single command writes the config, wires up the detected AI tools, enables
+automatic startup, and launches the relay:
 
 ```bash
-# Le mieux : passer la clé sur l'entrée standard (elle ne reste pas dans l'historique du shell)
+# Best practice: pass the key on stdin (keeps it out of your shell history)
 echo "aery_xxxxx" | aery setup
 
-# …ou via la variable d'environnement AERY_TOKEN
+# …or via the AERY_TOKEN environment variable
 AERY_TOKEN="aery_xxxxx" aery setup
 ```
 
-> Tu **peux** passer la clé en argument (`aery setup aery_xxxxx`), mais c'est déconseillé : un argument
-> reste dans l'historique du shell et est visible des autres processus. Le relais t'avertit si tu le fais.
+> You **can** pass the key as an argument (`aery setup aery_xxxxx`), but it's not recommended: an
+> argument stays in your shell history and is visible to other processes. The relay warns you if you do.
 
-C'est tout. Lance tes outils IA normalement — ta consommation remonte au tableau de bord.
-Pour tout retirer : `aery uninstall` puis `aery service uninstall`.
+That's it. Run your AI tools as usual — your usage flows to the dashboard.
+To remove everything: `aery uninstall` then `aery service uninstall`.
 
-## Les commandes
+## Commands
 
-| Commande | Ce qu'elle fait |
+| Command | What it does |
 |---|---|
-| `aery run` | Lance le relais (comportement par défaut). Il écoute sur `127.0.0.1:8080`. |
-| `aery supervise` | Lance le relais sous surveillance et le relance s'il plante ou se fige. Tourne en avant-plan ; Ctrl+C arrête tout. |
-| `aery setup` | Tout en une fois depuis la clé du tableau de bord : config, branchement des outils, démarrage auto, lancement. |
-| `aery install` | Branche tes outils IA sur le relais (choix interactif, ou `--tool claude-code --tool codex`). |
-| `aery uninstall` | Débranche tes outils et restaure l'état d'avant. |
-| `aery status` | Liste les outils IA détectés et lesquels sont branchés. |
-| `aery service install` | Active le démarrage automatique à l'ouverture de session (en fond, sans fenêtre, relance auto, sans droits admin). `aery service uninstall` le retire, `aery service status` l'affiche. |
+| `aery run` | Runs the relay (default behavior). Listens on `127.0.0.1:8080`. |
+| `aery supervise` | Runs the relay under supervision and restarts it if it crashes or hangs. Runs in the foreground; Ctrl+C stops everything. |
+| `aery setup` | Does everything at once from the dashboard key: config, tool wiring, auto-start, launch. |
+| `aery install` | Wires your AI tools up to the relay (interactive prompt, or `--tool claude-code --tool codex`). |
+| `aery uninstall` | Unwires your tools and restores the prior state. |
+| `aery status` | Lists detected AI tools and which ones are wired up. |
+| `aery service install` | Enables automatic startup at login (in the background, no window, auto-restart, no admin rights needed). `aery service uninstall` removes it, `aery service status` shows its state. |
 
-`aery install` et `aery uninstall` acceptent `--dry-run` : ils montrent les changements sans rien écrire.
-Tout est **réversible** et **non destructif** — la config existante de tes outils est préservée.
+`aery install` and `aery uninstall` accept `--dry-run`: they show the changes without writing anything.
+Everything is **reversible** and **non-destructive** — your tools' existing config is preserved.
 
-Les deux outils branchés à ce jour :
+The two tools wired up so far:
 
-- **Claude Code** — via `env.ANTHROPIC_BASE_URL` dans `~/.claude/settings.json`.
-- **Codex** — via un fournisseur `aery` dans `~/.codex/config.toml`.
+- **Claude Code** — via `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`.
+- **Codex** — via an `aery` provider in `~/.codex/config.toml`.
 
-## Réglages
+## Configuration
 
-Le relais marche sans configuration. Pour l'ajuster, l'ordre est : valeurs par défaut, puis le fichier
-`~/.aery/config.toml`, puis les variables d'environnement (la dernière source l'emporte).
+The relay works out of the box with no configuration. To tune it, the precedence order is: default
+values, then the `~/.aery/config.toml` file, then environment variables (the last source wins).
 
-| Variable | Défaut | Rôle |
+| Variable | Default | Role |
 |---|---|---|
-| `PROXY_PORT` | `8080` | Port d'écoute du relais. |
-| `AERY_UPSTREAM` | `https://api.anthropic.com` | Amont Anthropic par défaut (surtout utile en développement). OpenAI et Gemini ont une base fixe. |
-| `AERY_INGEST_URL` / `AERY_INGEST_KEY` | — | Serveur d'ingestion et clé. Normalement posés par `aery setup`. |
-| `RUST_LOG` | `info` | Verbosité des logs. |
+| `PROXY_PORT` | `8080` | The relay's listening port. |
+| `AERY_UPSTREAM` | `https://api.anthropic.com` | Default Anthropic upstream (mainly useful in development). OpenAI and Gemini have a fixed base. |
+| `AERY_INGEST_URL` / `AERY_INGEST_KEY` | — | Ingestion server and key. Normally set by `aery setup`. |
+| `RUST_LOG` | `info` | Log verbosity. |
 
-Le même nom de réglage est accepté dans `~/.aery/config.toml` sans le préfixe : `port`, `upstream`,
+The same setting name is accepted in `~/.aery/config.toml` without the prefix: `port`, `upstream`,
 `ingest_url`, `ingest_key`.
 
-Si l'envoi au serveur n'est pas configuré (pas d'`AERY_INGEST_URL`), le relais fonctionne quand même :
-il se contente de **logger** les mesures. Une URL d'amont ou d'ingestion non sécurisée (http vers un
-hôte distant) est refusée : l'amont fait échouer le démarrage, l'ingestion est simplement désactivée.
+If sending to the server isn't configured (no `AERY_INGEST_URL`), the relay still works: it simply
+**logs** the measurements. An insecure upstream or ingestion URL (http to a remote host) is rejected:
+for the upstream this fails startup, while for ingestion it's simply disabled.
 
-## Architecture en bref
+## Architecture at a glance
 
-Le code est découpé en une bibliothèque (`src/lib.rs`, toute la logique) et un binaire fin
-(`src/main.rs`). Règle de base : **un module, une responsabilité**, et **ne jamais bloquer le trafic**.
-Le chemin d'une requête : `server`/`handler` (l'écoute) → `providers` (quel fournisseur) → `forward`
-(l'appel au vrai fournisseur) → `tee` (duplique le flux de réponse) → `usage` (lit les tokens) →
-`ingest` (envoie la mesure au serveur, sans bloquer la réponse). À côté du trafic : `install` (brancher
-les outils), `service` (démarrage auto) et `supervisor` (le watchdog de relance). Toute erreur dans la
-mesure ou l'envoi est avalée et loggée, jamais renvoyée au client.
+The code is split into a library (`src/lib.rs`, all the logic) and a thin binary
+(`src/main.rs`). Ground rule: **one module, one responsibility**, and **never block traffic**.
+A request's path: `server`/`handler` (listening) → `providers` (which provider) → `forward`
+(the call to the real provider) → `tee` (duplicates the response stream) → `usage` (reads the
+tokens) → `ingest` (sends the measurement to the server, without blocking the response). Alongside
+the traffic path: `install` (wiring up tools), `service` (auto-start), and `supervisor` (the
+restart watchdog). Any error in measurement or sending is swallowed and logged, never returned to
+the client.
 
-Pour les détails : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Les fournisseurs reconnus
+## Supported providers
 
-| Fournisseur | Reconnu sur | Mesure les tokens en flux (SSE) et en JSON |
+| Provider | Recognized on | Measures tokens in streaming (SSE) and JSON |
 |---|---|---|
-| Anthropic | `/v1/messages`, hôte contenant `anthropic` | oui |
-| OpenAI | `/v1/chat/completions`, `/v1/responses`, hôte contenant `openai` | oui |
-| Google Gemini | `:generateContent`, `:streamGenerateContent`, `/v1beta/`, hôte contenant `generativelanguage` | oui |
+| Anthropic | `/v1/messages`, host containing `anthropic` | yes |
+| OpenAI | `/v1/chat/completions`, `/v1/responses`, host containing `openai` | yes |
+| Google Gemini | `:generateContent`, `:streamGenerateContent`, `/v1beta/`, host containing `generativelanguage` | yes |
 
-Ajouter un fournisseur = écrire un fichier de lecture (`src/providers/<x>.rs` + son lecteur dans
-`src/usage/`) et une ligne au catalogue (`src/providers/catalog.rs`), sans toucher au reste.
+Adding a provider means writing a reader file (`src/providers/<x>.rs` plus its reader in
+`src/usage/`) and adding a line to the catalog (`src/providers/catalog.rs`) — nothing else changes.
 
-## Développement
+## Development
 
 ```bash
-cargo test --all-targets            # tests unitaires + intégration
-cargo clippy --all-targets          # lints (pedantic, sans warning)
-cargo fmt                           # format
+cargo test --all-targets            # unit + integration tests
+cargo clippy --all-targets          # lints (pedantic, zero warnings)
+cargo fmt                           # formatting
 ```
 
-La CI (`.github/workflows/ci.yml`) rejoue fmt + clippy + tests sur Linux/macOS/Windows à chaque push
-sur `main` et sur chaque pull request, plus un audit de sécurité des dépendances (relancé aussi une
-fois par semaine pour attraper les nouvelles alertes).
+CI (`.github/workflows/ci.yml`) runs fmt + clippy + tests on Linux/macOS/Windows on every push to
+`main` and on every pull request, plus a dependency security audit (also re-run weekly to catch new
+advisories).
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — comment le relais marche à l'intérieur (modules, cycle d'une requête, patterns, superviseur).
-- [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — tous les réglages : fichier de config, variables d'environnement, format du jeton.
-- [docs/SECURITY.md](docs/SECURITY.md) — modèle de menace, ce qui est protégé, ce qui part (métadonnées seulement), comment signaler une faille.
-- [docs/PROVIDERS.md](docs/PROVIDERS.md) — les fournisseurs reconnus et comment en ajouter un.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — monter le projet, lancer les tests, le style de code.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the relay works internally (modules, request lifecycle, patterns, supervisor).
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — every setting: config file, environment variables, token format.
+- [docs/SECURITY.md](docs/SECURITY.md) — threat model, what's protected, what leaves the machine (metadata only), how to report a vulnerability.
+- [docs/PROVIDERS.md](docs/PROVIDERS.md) — supported providers and how to add one.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — setting up the project, running tests, code style.
 
-## Licence
+## License
 
-Au choix : [MIT](LICENSE-MIT) **OU** [Apache-2.0](LICENSE-APACHE).
+Licensed under either of [MIT](LICENSE-MIT) **OR** [Apache-2.0](LICENSE-APACHE) at your option.

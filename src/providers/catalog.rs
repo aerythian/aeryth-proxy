@@ -1,6 +1,6 @@
-//! Le catalogue des fournisseurs — **pattern Registry**. Construit depuis la config au
-//! démarrage ; le handler l'interroge pour router chaque requête vers le bon `Provider`.
-//! Ajouter une IA = une ligne dans `from_config`, le reste du code est inchangé.
+//! The provider catalog — a **Registry pattern**. Built from the config at
+//! startup; the handler queries it to route each request to the right `Provider`.
+//! Adding a new AI provider means adding one line in `from_config` — the rest of the code is unchanged.
 
 use super::anthropic::Anthropic;
 use super::google::Gemini;
@@ -14,9 +14,9 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn from_config(config: &Config) -> Self {
-        // L'ordre n'importe que pour des `matches` qui se recouvriraient — ici ils sont disjoints
-        // (par chemin / hôte). Anthropic garde un amont configurable (`AERY_UPSTREAM`, dev/tests) ;
-        // OpenAI et Gemini ont une base fixe.
+        // Order only matters if `matches` implementations overlap — here they're disjoint
+        // (by path / host). Anthropic keeps a configurable upstream (`AERY_UPSTREAM`, for dev/tests);
+        // OpenAI and Gemini have a fixed base URL.
         let providers: Vec<Box<dyn Provider>> = vec![
             Box::new(Anthropic::new(config.upstream.clone())),
             Box::new(OpenAi::new()),
@@ -25,9 +25,9 @@ impl Catalog {
         Self { providers }
     }
 
-    /// Route une requête vers le fournisseur qui la reconnaît, ou `None` si aucun.
-    /// On NE replie PAS sur un amont par défaut : une requête non reconnue est rejetée par le
-    /// handler (sécurité — jamais de forward d'une clé vers un amont qu'on n'a pas identifié).
+    /// Routes a request to the provider that recognizes it, or `None` if none does.
+    /// This deliberately does NOT fall back to a default upstream: an unrecognized request is
+    /// rejected by the handler (security — never forward a key to an upstream we haven't identified).
     pub fn route(&self, host: &str, path: &str) -> Option<&dyn Provider> {
         self.providers
             .iter()
@@ -51,7 +51,7 @@ mod tests {
     }
 
     #[test]
-    fn route_vers_le_bon_fournisseur() {
+    fn routes_to_the_correct_provider() {
         let catalog = Catalog::from_config(&config());
         assert!(catalog
             .route("127.0.0.1:8080", "/v1/messages")
@@ -68,9 +68,9 @@ mod tests {
     }
 
     #[test]
-    fn route_inconnue_rejetee() {
+    fn unknown_route_is_rejected() {
         let catalog = Catalog::from_config(&config());
-        // chemin non reconnu → None (le handler répondra une erreur, pas de forward aveugle).
-        assert!(catalog.route("127.0.0.1:8080", "/inconnu").is_none());
+        // Unrecognized path → None (the handler responds with an error, no blind forwarding).
+        assert!(catalog.route("127.0.0.1:8080", "/unknown").is_none());
     }
 }

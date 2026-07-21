@@ -4,6 +4,8 @@ import { logger } from "./logger.js";
 
 /** Event metadata envoyé au backend (toujours, dans les deux modes). */
 export interface UsageEvent {
+  /** Stable proxy correlation reference; enables backend and connector idempotency. */
+  eventRef: string;
   userId: string | null;
   appSource: string | null;
   provider: ProviderId | string | null;

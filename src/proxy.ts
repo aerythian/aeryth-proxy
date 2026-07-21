@@ -135,6 +135,7 @@ export class MitmProxy {
 
   private recordShadow(host: string, label: string | null = null, userId: string | null = null): void {
     const event: UsageEvent = {
+      eventRef: randomUUID(),
       userId,
       appSource: "web",
       provider: label,
@@ -489,6 +490,7 @@ export class MitmProxy {
     },
   ): void {
     const event: UsageEvent = {
+      eventRef: ctx.eventRef,
       userId: ctx.userId,
       appSource: ctx.appSource,
       provider: ctx.provider,

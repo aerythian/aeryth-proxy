@@ -2,32 +2,14 @@
 //! response, whether streamed as SSE (`alt=sse`), streamed as a JSON array (response is an array
 //! of chunks), or non-streamed (single JSON object), without ever blocking the client.
 
+use super::framing::{BodyReader, Shape};
 use super::{Usage, UsageParser};
 use serde_json::Value;
 
-/// Read buffer cap (memory safeguard; the `usageMetadata` block we actually need is tiny).
-const MAX_BUFFER: usize = 16 * 1024 * 1024;
-/// UTF-8 BOM — skipped at the start of the stream so it doesn't throw off format detection.
-const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
-
-#[derive(Default, PartialEq)]
-enum Mode {
-    #[default]
-    Unknown,
-    /// SSE stream: `data: {chunk}` lines separated by blank lines (`alt=sse`).
-    Sse,
-    /// Single JSON object at the root (non-streamed `generateContent`).
-    Raw,
-    /// JSON array of chunks (streaming without `alt=sse`: `[ {chunk}, {chunk}, … ]`).
-    JsonArray,
-}
-
 #[derive(Default)]
 pub struct GeminiParser {
-    /// Pending bytes: stitches SSE lines that were split across two chunks (and, in Raw/JsonArray
-    /// mode, holds the entire body, which is only parsed at the end).
-    buffer: Vec<u8>,
-    mode: Mode,
+    /// Buffers the body and hands back complete JSON payloads (see `usage::framing`).
+    reader: BodyReader,
     model: Option<String>,
     /// `promptTokenCount`: total input (already includes `cachedContentTokenCount`).
     prompt_tokens: Option<u64>,
@@ -40,51 +22,6 @@ pub struct GeminiParser {
 }
 
 impl GeminiParser {
-    /// The format is identified from the first meaningful byte: `{` = non-streamed JSON,
-    /// `[` = JSON array, anything else = SSE.
-    fn detect_mode(&mut self) {
-        if self.mode != Mode::Unknown {
-            return;
-        }
-        // Skip a possible leading UTF-8 BOM (otherwise JSON would be misclassified as SSE).
-        let bytes: &[u8] = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
-        for &b in bytes {
-            match b {
-                b' ' | b'\r' | b'\n' | b'\t' => {}
-                b'{' => {
-                    self.mode = Mode::Raw;
-                    return;
-                }
-                b'[' => {
-                    self.mode = Mode::JsonArray;
-                    return;
-                }
-                _ => {
-                    self.mode = Mode::Sse;
-                    return;
-                }
-            }
-        }
-    }
-
-    /// SSE: process complete lines, keeping the partial remainder in the buffer.
-    fn process_sse_lines(&mut self) {
-        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-            let text = std::str::from_utf8(&line).unwrap_or("").trim();
-            // Gemini only emits `data:` lines (no `event:`/`id:`).
-            if let Some(rest) = text.strip_prefix("data:") {
-                let rest = rest.trim();
-                if rest.is_empty() || rest == "[DONE]" {
-                    continue;
-                }
-                if let Ok(json) = serde_json::from_str::<Value>(rest) {
-                    self.apply_chunk(&json);
-                }
-            }
-        }
-    }
-
     /// Applies a chunk (a `GenerateContentResponse` object). `usageMetadata` sits at the ROOT and
     /// carries cumulative TOTALS; it's only emitted on the last chunk when streaming. We therefore
     /// keep the LAST value seen — we never sum across chunks.
@@ -136,50 +73,41 @@ impl GeminiParser {
         })
     }
 
-    /// Non-streamed: a single JSON object spanning the whole buffer.
-    fn parse_raw(&self) -> Option<Usage> {
-        let bytes = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
-        let json: Value = serde_json::from_slice(bytes).ok()?;
-        let mut tmp = GeminiParser::default();
-        tmp.apply_chunk(&json);
-        tmp.build_usage()
+    /// Non-streamed: a single JSON object spanning the whole body.
+    fn parse_object(&self) -> Option<Usage> {
+        Self::replay(std::slice::from_ref(&self.reader.object()?))
     }
 
     /// Streaming without `alt=sse`: the entire body is a JSON array of chunks. We parse it once
     /// the response is complete and keep the LAST `usageMetadata` (cumulative totals).
-    fn parse_json_array(&self) -> Option<Usage> {
-        let bytes = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
-        let json: Value = serde_json::from_slice(bytes).ok()?;
-        let chunks = json.as_array()?;
-        let mut tmp = GeminiParser::default();
+    fn parse_array(&self) -> Option<Usage> {
+        Self::replay(&self.reader.array()?)
+    }
+
+    /// Runs chunks through the same accumulation the SSE path uses, on a scratch parser —
+    /// so a body that arrives all at once is read exactly like one that arrives in pieces.
+    fn replay(chunks: &[Value]) -> Option<Usage> {
+        let mut scratch = GeminiParser::default();
         for chunk in chunks {
-            tmp.apply_chunk(chunk);
+            scratch.apply_chunk(chunk);
         }
-        tmp.build_usage()
+        scratch.build_usage()
     }
 }
 
 impl UsageParser for GeminiParser {
     fn feed(&mut self, chunk: &[u8]) {
-        // Memory safeguard: an abnormally large response (compromised upstream, or an SSE
-        // "line" with no `\n`) must not grow the buffer without bound.
-        if self.buffer.len() >= MAX_BUFFER {
-            return;
+        for event in self.reader.feed(chunk) {
+            self.apply_chunk(&event);
         }
-        self.buffer.extend_from_slice(chunk);
-        self.detect_mode();
-        if self.mode == Mode::Sse {
-            self.process_sse_lines();
-        }
-        // In Raw/JsonArray mode we leave everything in the buffer and parse at the end, in usage().
     }
 
     fn usage(&self) -> Option<Usage> {
-        match self.mode {
-            Mode::Raw => self.parse_raw(),
-            Mode::JsonArray => self.parse_json_array(),
+        match self.reader.shape() {
+            Shape::Object => self.parse_object(),
+            Shape::Array => self.parse_array(),
             // In SSE mode the counters have already been accumulated chunk by chunk.
-            Mode::Sse | Mode::Unknown => self.build_usage(),
+            Shape::Sse | Shape::Unknown => self.build_usage(),
         }
     }
 }

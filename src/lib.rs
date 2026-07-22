@@ -59,6 +59,16 @@ impl AppState {
     }
 }
 
+/// Prefix marking a line the CLI prints about an action: what it *would* do, or what it did.
+/// Shared so `install` and `service` never drift into announcing themselves differently.
+pub(crate) fn marker(dry_run: bool) -> &'static str {
+    if dry_run {
+        "[dry-run] "
+    } else {
+        "✓ "
+    }
+}
+
 /// Upstream HTTP client, configured for a service (timeouts, identity, pool) — rather than the
 /// bare defaults of `Client::new()`.
 fn http_client() -> reqwest::Client {

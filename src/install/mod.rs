@@ -66,14 +66,37 @@ pub fn print_status() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `aeryth install`: wires the chosen tools (interactive selection if no `--tool`).
-pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyhow::Result<()> {
+/// Rejects a relay URL that would carry the API key and the tool's prompts in plaintext to
+/// another host. Guards every entry point that writes a URL into a tool's config.
+fn check_relay_url(relay_url: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::config::is_tls_safe(relay_url),
         "Relay URL rejected: {relay_url} — expected http://127.0.0.1:… (loopback) or https://… (otherwise the API key and tool prompts would travel to this host in plaintext)."
     );
+    Ok(())
+}
+
+/// The adapters whose tool is actually present on this machine.
+fn detected(tools: &[Box<dyn Tool>]) -> Vec<&dyn Tool> {
+    tools.iter().filter(|t| t.detect()).map(|b| &**b).collect()
+}
+
+/// Narrows a list to the `--tool` ids given, or leaves it whole when none were.
+fn by_ids<'a>(tools: Vec<&'a dyn Tool>, selected: &[String]) -> Vec<&'a dyn Tool> {
+    if selected.is_empty() {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .filter(|t| selected.iter().any(|s| s == t.id()))
+        .collect()
+}
+
+/// `aeryth install`: wires the chosen tools (interactive selection if no `--tool`).
+pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyhow::Result<()> {
+    check_relay_url(relay_url)?;
     let tools = all_tools();
-    let detected: Vec<&dyn Tool> = tools.iter().filter(|t| t.detect()).map(|b| &**b).collect();
+    let detected = detected(&tools);
     if detected.is_empty() {
         println!("No AI tools detected on this machine.");
         return Ok(());
@@ -87,7 +110,12 @@ pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyho
 
     for t in chosen {
         let change = t.install(relay_url, dry_run)?;
-        println!("{}{} : {}", marker(dry_run), t.name(), change.summary);
+        println!(
+            "{}{} : {}",
+            crate::marker(dry_run),
+            t.name(),
+            change.summary
+        );
     }
     if !dry_run {
         println!("\nDone. Launch your tools as usual — usage will show up on the dashboard.");
@@ -98,19 +126,16 @@ pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyho
 
 /// Wires ALL detected tools, without interactive selection (for `aeryth setup`).
 pub fn wire_all_detected(relay_url: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        crate::config::is_tls_safe(relay_url),
-        "Relay URL rejected: {relay_url} — expected http://127.0.0.1:… (loopback) or https://…."
-    );
+    check_relay_url(relay_url)?;
     let tools = all_tools();
-    let detected: Vec<&dyn Tool> = tools.iter().filter(|t| t.detect()).map(|b| &**b).collect();
+    let detected = detected(&tools);
     if detected.is_empty() {
         println!("No AI tools detected — the relay will run, but nothing is wired to it.");
         return Ok(());
     }
     for t in detected {
         let change = t.install(relay_url, false)?;
-        println!("✓ {} : {}", t.name(), change.summary);
+        println!("{}{} : {}", crate::marker(false), t.name(), change.summary);
     }
     Ok(())
 }
@@ -127,17 +152,14 @@ pub fn run_uninstall(selected: &[String], dry_run: bool) -> anyhow::Result<()> {
         println!("No tool is wired to the relay.");
         return Ok(());
     }
-    let chosen: Vec<&dyn Tool> = if selected.is_empty() {
-        wired
-    } else {
-        wired
-            .into_iter()
-            .filter(|t| selected.iter().any(|s| s == t.id()))
-            .collect()
-    };
-    for t in chosen {
+    for t in by_ids(wired, selected) {
         let change = t.uninstall(dry_run)?;
-        println!("{}{} : {}", marker(dry_run), t.name(), change.summary);
+        println!(
+            "{}{} : {}",
+            crate::marker(dry_run),
+            t.name(),
+            change.summary
+        );
     }
     Ok(())
 }
@@ -145,11 +167,7 @@ pub fn run_uninstall(selected: &[String], dry_run: bool) -> anyhow::Result<()> {
 /// Tool selection: uses `--tool` values if provided, otherwise interactive checkboxes.
 fn choose<'a>(detected: &[&'a dyn Tool], selected: &[String]) -> anyhow::Result<Vec<&'a dyn Tool>> {
     if !selected.is_empty() {
-        return Ok(detected
-            .iter()
-            .filter(|t| selected.iter().any(|s| s == t.id()))
-            .copied()
-            .collect());
+        return Ok(by_ids(detected.to_vec(), selected));
     }
     let labels: Vec<&str> = detected.iter().map(|t| t.name()).collect();
     let picks = MultiSelect::new()
@@ -157,14 +175,6 @@ fn choose<'a>(detected: &[&'a dyn Tool], selected: &[String]) -> anyhow::Result<
         .items(&labels)
         .interact()?;
     Ok(picks.into_iter().map(|i| detected[i]).collect())
-}
-
-fn marker(dry_run: bool) -> &'static str {
-    if dry_run {
-        "[dry-run] "
-    } else {
-        "✓ "
-    }
 }
 
 // --- helpers shared by the adapters ---

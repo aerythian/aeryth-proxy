@@ -61,6 +61,7 @@ src/
 
   usage/             Token reading (one reader per format).
     mod.rs           The Usage struct (the raw measurement) + the UsageParser trait.
+    framing.rs       Body framing shared by every reader (shape detection, SSE line splitting).
     anthropic.rs     Anthropic reader (SSE + non-streaming JSON).
     openai.rs        OpenAI reader (Chat + Responses, SSE + JSON).
     google.rs        Gemini reader (SSE alt=sse + JSON array + non-streaming JSON).
@@ -129,7 +130,7 @@ For each module: **what it does**, **what it doesn't do** (the SRP guardrail), *
 - **Does:** `feed(&[u8])` consumes chunks (reassembling them, spotting `data:` lines in SSE), `usage()` returns the measurement once it's ready. Each file understands **exactly one** format and normalizes it to the same `Usage` struct (provider, model, input/output tokens, cache). Pure domain logic.
 - **Does not:** touch the network; know anything about the client or the server. Just "bytes in, `Usage` out."
 - **Depends on:** `serde_json`, nothing else. **Testable against real captures** (every reader has its own tests, including the "stream split mid-chunk" case and the "no usage" case).
-- **Detail:** each reader detects the format from the first meaningful byte (`{` = JSON, `[` = JSON array for Gemini, otherwise SSE), skips an optional UTF-8 BOM, and caps its buffer (16 MB).
+- **Detail:** the buffering half is shared, in `framing.rs`: it detects the shape from the first meaningful byte (`{` = one JSON object, `[` = an array of chunks, otherwise SSE), skips an optional UTF-8 BOM, splits `data:` lines back out of chunks that arrive cut in half, and caps its buffer (16 MB). A reader therefore only holds what is provider-specific — which fields mean what. Adding a provider means writing that half alone.
 
 ### `event` + `ingest`
 - **`event` does:** defines `UsageEvent`, the exact shape sent to the server (camelCase fields via serde, matching the contract). A pure value, built from a `Usage` plus context (upstream host, source app, latency). In OSS, `toolStatus` is always `"unknown"` (no approved/shadow classification).

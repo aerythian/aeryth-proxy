@@ -1,27 +1,14 @@
 //! Parser for the Anthropic (Claude) response format. Reads token usage from the
 //! response, whether streamed (SSE) or non-streamed (JSON), without ever blocking the client.
 
+use super::framing::{BodyReader, Shape};
 use super::{Usage, UsageParser};
 use serde_json::Value;
 
-/// Read buffer cap (memory safeguard; the actual `usage` block we care about is tiny).
-const MAX_BUFFER: usize = 16 * 1024 * 1024;
-/// UTF-8 BOM — skipped at the start of the stream so it doesn't throw off format detection.
-const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
-
-#[derive(Default, PartialEq)]
-enum Mode {
-    #[default]
-    Unknown,
-    Sse,
-    Raw,
-}
-
 #[derive(Default)]
 pub struct AnthropicParser {
-    /// Pending bytes: stitches SSE lines back together when they're split across chunks.
-    buffer: Vec<u8>,
-    mode: Mode,
+    /// Buffers the body and hands back complete JSON payloads (see `usage::framing`).
+    reader: BodyReader,
     model: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -30,45 +17,6 @@ pub struct AnthropicParser {
 }
 
 impl AnthropicParser {
-    /// The format is identified from the first meaningful byte: `{` = non-stream JSON, otherwise SSE.
-    fn detect_mode(&mut self) {
-        if self.mode != Mode::Unknown {
-            return;
-        }
-        // Skip a leading UTF-8 BOM, if present (otherwise a JSON body would be misdetected as SSE).
-        let bytes: &[u8] = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
-        for &b in bytes {
-            match b {
-                b' ' | b'\r' | b'\n' | b'\t' => {}
-                b'{' => {
-                    self.mode = Mode::Raw;
-                    return;
-                }
-                _ => {
-                    self.mode = Mode::Sse;
-                    return;
-                }
-            }
-        }
-    }
-
-    /// SSE: process complete lines, keeping any partial trailing line in the buffer.
-    fn process_sse_lines(&mut self) {
-        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-            let text = std::str::from_utf8(&line).unwrap_or("").trim();
-            if let Some(rest) = text.strip_prefix("data:") {
-                let rest = rest.trim();
-                if rest.is_empty() || rest == "[DONE]" {
-                    continue;
-                }
-                if let Ok(json) = serde_json::from_str::<Value>(rest) {
-                    self.apply_sse_event(&json);
-                }
-            }
-        }
-    }
-
     fn apply_sse_event(&mut self, json: &Value) {
         match json.get("type").and_then(Value::as_str) {
             Some("message_start") => {
@@ -104,10 +52,9 @@ impl AnthropicParser {
         }
     }
 
-    /// Non-stream: a single JSON object spanning the entire buffer.
-    fn parse_raw(&self) -> Option<Usage> {
-        let bytes = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
-        let json: Value = serde_json::from_slice(bytes).ok()?;
+    /// Non-stream: a single JSON object spanning the entire body.
+    fn parse_object(&self) -> Option<Usage> {
+        let json = self.reader.object()?;
         let u = json.get("usage")?;
         Some(Usage {
             provider: Some("anthropic".to_string()),
@@ -125,23 +72,17 @@ impl AnthropicParser {
 
 impl UsageParser for AnthropicParser {
     fn feed(&mut self, chunk: &[u8]) {
-        // Memory safeguard: an abnormally large response (a compromised upstream, or an SSE
-        // "line" with no `\n`) must not grow the buffer without bound.
-        if self.buffer.len() >= MAX_BUFFER {
-            return;
+        for event in self.reader.feed(chunk) {
+            self.apply_sse_event(&event);
         }
-        self.buffer.extend_from_slice(chunk);
-        self.detect_mode();
-        if self.mode == Mode::Sse {
-            self.process_sse_lines();
-        }
-        // In Raw mode, everything stays in the buffer and gets parsed at the end, in usage().
     }
 
     fn usage(&self) -> Option<Usage> {
-        if self.mode == Mode::Raw {
-            return self.parse_raw();
+        if self.reader.shape() == Shape::Object {
+            return self.parse_object();
         }
+        // Anthropic never sends an array body; if one shows up, no counter was ever set
+        // and we report nothing — same outcome as before, without a special case.
         if self.input_tokens.is_none() && self.output_tokens.is_none() {
             return None;
         }

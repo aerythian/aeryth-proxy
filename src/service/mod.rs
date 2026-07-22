@@ -47,9 +47,8 @@ pub fn manager() -> Box<dyn ServiceManager> {
 // --- handlers invoked by the CLI ---
 
 pub fn install(dry_run: bool) -> anyhow::Result<()> {
-    let m = manager();
-    let summary = m.install(dry_run)?;
-    println!("{}{summary}", if dry_run { "[dry-run] " } else { "✓ " });
+    let summary = manager().install(dry_run)?;
+    println!("{}{summary}", crate::marker(dry_run));
     if !dry_run {
         println!("The relay will start at login. To launch it now: aeryth run");
     }
@@ -58,7 +57,7 @@ pub fn install(dry_run: bool) -> anyhow::Result<()> {
 
 pub fn uninstall(dry_run: bool) -> anyhow::Result<()> {
     let summary = manager().uninstall(dry_run)?;
-    println!("{}{summary}", if dry_run { "[dry-run] " } else { "✓ " });
+    println!("{}{summary}", crate::marker(dry_run));
     Ok(())
 }
 

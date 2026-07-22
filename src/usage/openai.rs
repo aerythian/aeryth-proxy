@@ -13,27 +13,14 @@
 //! `cached_tokens` is **already counted** in the input total (`prompt_tokens`/`input_tokens`)
 //! — we don't add it on top.
 
+use super::framing::{BodyReader, Shape};
 use super::{Usage, UsageParser};
 use serde_json::Value;
 
-/// Cap on the read buffer (memory safeguard; the actual `usage` block is tiny).
-const MAX_BUFFER: usize = 16 * 1024 * 1024;
-/// UTF-8 BOM — skipped at the start of the stream so it doesn't throw off format detection.
-const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
-
-#[derive(Default, PartialEq)]
-enum Mode {
-    #[default]
-    Unknown,
-    Sse,
-    Raw,
-}
-
 #[derive(Default)]
 pub struct OpenAiParser {
-    /// Pending bytes: reassembles SSE lines split across chunk boundaries.
-    buffer: Vec<u8>,
-    mode: Mode,
+    /// Buffers the body and hands back complete JSON payloads (see `usage::framing`).
+    reader: BodyReader,
     model: Option<String>,
     tokens_in: Option<u64>,
     tokens_out: Option<u64>,
@@ -41,46 +28,6 @@ pub struct OpenAiParser {
 }
 
 impl OpenAiParser {
-    /// The format is identified from the first meaningful byte: `{` = non-stream JSON, else SSE.
-    fn detect_mode(&mut self) {
-        if self.mode != Mode::Unknown {
-            return;
-        }
-        // Skip a possible leading UTF-8 BOM (otherwise JSON would be misclassified as SSE).
-        let bytes: &[u8] = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
-        for &b in bytes {
-            match b {
-                b' ' | b'\r' | b'\n' | b'\t' => {}
-                b'{' => {
-                    self.mode = Mode::Raw;
-                    return;
-                }
-                _ => {
-                    self.mode = Mode::Sse;
-                    return;
-                }
-            }
-        }
-    }
-
-    /// SSE: process complete lines, keeping any partial trailing line in the buffer.
-    fn process_sse_lines(&mut self) {
-        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-            let text = std::str::from_utf8(&line).unwrap_or("").trim();
-            if let Some(rest) = text.strip_prefix("data:") {
-                let rest = rest.trim();
-                // End-of-stream sentinel (Chat Completions): skip it, it isn't JSON.
-                if rest.is_empty() || rest == "[DONE]" {
-                    continue;
-                }
-                if let Ok(json) = serde_json::from_str::<Value>(rest) {
-                    self.apply_sse_event(&json);
-                }
-            }
-        }
-    }
-
     /// Applies an SSE event, regardless of which API produced it.
     ///
     /// - Chat Completions: every content chunk carries `usage: null`; the usage block only
@@ -123,10 +70,9 @@ impl OpenAiParser {
         }
     }
 
-    /// Non-stream: a single JSON object across the whole buffer (Chat or Responses).
-    fn parse_raw(&self) -> Option<Usage> {
-        let bytes = self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer);
-        let json: Value = serde_json::from_slice(bytes).ok()?;
+    /// Non-stream: a single JSON object across the whole body (Chat or Responses).
+    fn parse_object(&self) -> Option<Usage> {
+        let json = self.reader.object()?;
         let usage = json.get("usage").filter(|u| !u.is_null())?;
         Some(Usage {
             provider: Some("openai".to_string()),
@@ -166,22 +112,14 @@ fn cached_tokens(usage: &Value) -> Option<u64> {
 
 impl UsageParser for OpenAiParser {
     fn feed(&mut self, chunk: &[u8]) {
-        // Memory safeguard: an abnormally large response (a misbehaving upstream, or an SSE
-        // "line" with no `\n`) must not grow the buffer without bound.
-        if self.buffer.len() >= MAX_BUFFER {
-            return;
+        for event in self.reader.feed(chunk) {
+            self.apply_sse_event(&event);
         }
-        self.buffer.extend_from_slice(chunk);
-        self.detect_mode();
-        if self.mode == Mode::Sse {
-            self.process_sse_lines();
-        }
-        // In Raw mode, everything stays in the buffer and is parsed later, in usage().
     }
 
     fn usage(&self) -> Option<Usage> {
-        if self.mode == Mode::Raw {
-            return self.parse_raw();
+        if self.reader.shape() == Shape::Object {
+            return self.parse_object();
         }
         if self.tokens_in.is_none() && self.tokens_out.is_none() {
             return None;

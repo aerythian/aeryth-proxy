@@ -22,5 +22,6 @@ pub trait UsageParser: Send {
 }
 
 pub mod anthropic;
+pub mod framing;
 pub mod google;
 pub mod openai;

@@ -22,6 +22,10 @@ pub fn run(key: Option<&str>) -> anyhow::Result<()> {
     let token = resolve_token(key)?;
     let creds = parse_token(&token)?;
 
+    // Before writing anything: reclaim whatever the relay's former name left behind, so the two
+    // installs never coexist (see `migrate`). No-op on a machine that never saw it.
+    crate::migrate::from_legacy_install();
+
     crate::config::write_ingest(&creds.url, &creds.secret)?;
     println!(
         "✓ config written: {}",

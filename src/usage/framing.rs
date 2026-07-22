@@ -52,6 +52,7 @@ impl BodyReader {
             return Vec::new();
         }
         self.buffer.extend_from_slice(chunk);
+        self.consume_bom();
         self.detect_shape();
         if self.shape == Shape::Sse {
             self.take_sse_events()
@@ -77,15 +78,34 @@ impl BodyReader {
         }
     }
 
-    /// The buffered body, without its BOM.
+    /// The buffered body.
     fn body(&self) -> &[u8] {
-        self.buffer.strip_prefix(BOM).unwrap_or(&self.buffer)
+        &self.buffer
+    }
+
+    /// Eats a leading BOM, once, out of the buffer itself.
+    ///
+    /// Skipping it only at shape detection isn't enough: the bytes stay in the buffer, and
+    /// `str::trim` does **not** strip U+FEFF (it isn't whitespace in Unicode), so the first SSE
+    /// line would read `\u{FEFF}data: …` and never match — losing the one event that carries the
+    /// input token count. Removing it at the source means nothing downstream has to know.
+    fn consume_bom(&mut self) {
+        // A BOM can only sit at the very head, so there is nothing to do once the shape is known.
+        if self.shape == Shape::Unknown && self.buffer.starts_with(BOM) {
+            self.buffer.drain(..BOM.len());
+        }
     }
 
     /// The shape is identified from the first meaningful byte: `{` = one object, `[` = an
     /// array, anything else = SSE. Decided once, then left alone.
     fn detect_shape(&mut self) {
         if self.shape != Shape::Unknown {
+            return;
+        }
+        // A BOM can arrive split across two chunks. While the buffer is still a strict prefix of
+        // one we cannot tell it from a body that genuinely starts with those bytes, and guessing
+        // would lock the shape onto a half-read marker for the whole response — so we wait.
+        if !self.buffer.is_empty() && BOM.starts_with(&self.buffer) {
             return;
         }
         for &b in self.body() {
@@ -129,7 +149,7 @@ impl BodyReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{BodyReader, Shape};
+    use super::{BodyReader, Shape, MAX_BUFFER};
 
     #[test]
     fn splits_sse_lines_and_ignores_framing_lines() {
@@ -173,5 +193,58 @@ mod tests {
         let events = r.feed(b"data: {not json}\ndata: {\"a\":2}\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["a"], 2);
+    }
+
+    /// `str::trim` does not strip U+FEFF, so a BOM left in the buffer would make the first
+    /// `data:` line unmatchable — for Anthropic, that is the line carrying the input tokens.
+    #[test]
+    fn a_bom_does_not_swallow_the_first_sse_event() {
+        let mut r = BodyReader::default();
+        let mut body = vec![0xEF, 0xBB, 0xBF];
+        body.extend_from_slice(b"data: {\"a\":1}\n\n");
+
+        let events = r.feed(&body);
+
+        assert_eq!(r.shape(), Shape::Sse);
+        assert_eq!(events.len(), 1, "the first event survives the BOM");
+        assert_eq!(events[0]["a"], 1);
+    }
+
+    /// A BOM cut across a chunk boundary must not be mistaken for the start of an SSE body:
+    /// the shape is decided once, so guessing early would misread the whole response.
+    #[test]
+    fn a_bom_split_across_chunks_still_yields_an_object() {
+        let mut r = BodyReader::default();
+
+        assert!(r.feed(&[0xEF]).is_empty());
+        assert_eq!(r.shape(), Shape::Unknown, "not enough to decide yet");
+        assert!(r.feed(&[0xBB]).is_empty());
+        assert_eq!(r.shape(), Shape::Unknown);
+        assert!(r.feed(b"\xBF{\"usage\":{\"input_tokens\":3}}").is_empty());
+
+        assert_eq!(r.shape(), Shape::Object);
+        assert_eq!(
+            r.object().expect("a JSON object")["usage"]["input_tokens"],
+            3
+        );
+    }
+
+    /// The buffer cap is the only thing bounding memory against a hostile upstream, so it is
+    /// worth pinning: past it, bytes are dropped instead of accumulated.
+    #[test]
+    fn buffering_stops_at_the_cap() {
+        let mut r = BodyReader::default();
+        r.feed(b"data: ");
+        r.feed(&vec![b'x'; MAX_BUFFER]);
+        let before = r.buffer.len();
+
+        let events = r.feed(b"\ndata: {\"a\":1}\n");
+
+        assert_eq!(
+            r.buffer.len(),
+            before,
+            "nothing more is buffered past the cap"
+        );
+        assert!(events.is_empty(), "and nothing more is parsed out of it");
     }
 }

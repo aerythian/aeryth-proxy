@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-fn path(home: &Path) -> PathBuf {
+pub(crate) fn path(home: &Path) -> PathBuf {
     home.join(".aeryth").join("state.json")
 }
 
@@ -30,10 +30,19 @@ fn save(home: &Path, map: &Map<String, Value>) -> anyhow::Result<()> {
 }
 
 /// Records the previous value of a key (`None` = the key did not exist before).
+///
+/// **The first write wins.** What we need to remember is the state the tool was in before *any*
+/// relay touched it. Re-running the installer — or installing over a relay that is already wired —
+/// would otherwise overwrite that with the relay's own URL, and `uninstall` would then "restore"
+/// a relay that is no longer running instead of unwiring the tool.
 pub fn record(home: &Path, tool: &str, key: &str, previous: Option<&str>) -> anyhow::Result<()> {
     let mut m = load(home);
+    let entry = format!("{tool}.{key}");
+    if m.contains_key(&entry) {
+        return Ok(());
+    }
     let v = previous.map_or(Value::Null, |s| Value::String(s.to_string()));
-    m.insert(format!("{tool}.{key}"), v);
+    m.insert(entry, v);
     save(home, &m)
 }
 
@@ -85,6 +94,30 @@ mod tests {
             take_previous(&tmp, "outil", "K2").unwrap(),
             Recorded::Absent
         ));
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Re-installing over an already-wired tool must not overwrite the pristine value with the
+    /// relay's own URL — otherwise uninstall restores a relay instead of unwiring the tool.
+    #[test]
+    fn the_first_recorded_value_wins() {
+        let tmp = std::env::temp_dir().join(format!("aeryth-state-once-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        record(
+            &tmp,
+            "claude-code",
+            "URL",
+            Some("https://api.anthropic.com"),
+        )
+        .unwrap();
+        record(&tmp, "claude-code", "URL", Some("http://127.0.0.1:8080")).unwrap();
+
+        assert!(
+            matches!(take_previous(&tmp, "claude-code", "URL").unwrap(), Recorded::Previous(v) if v == "https://api.anthropic.com"),
+            "the value from before any relay touched the tool is the one restored"
+        );
 
         std::fs::remove_dir_all(&tmp).ok();
     }

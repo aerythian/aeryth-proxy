@@ -40,6 +40,11 @@ pub trait Tool: Send + Sync {
     fn uninstall(&self, dry_run: bool) -> anyhow::Result<Change>;
 }
 
+/// Where the reversibility record lives for the current user.
+pub(crate) fn state_path() -> std::path::PathBuf {
+    state::path(&dirs::home_dir().unwrap_or_default())
+}
+
 /// The known tools, instantiated for the current machine.
 pub fn all_tools() -> Vec<Box<dyn Tool>> {
     let home = dirs::home_dir().unwrap_or_default();
@@ -95,14 +100,17 @@ fn by_ids<'a>(tools: Vec<&'a dyn Tool>, selected: &[String]) -> Vec<&'a dyn Tool
 /// `aeryth install`: wires the chosen tools (interactive selection if no `--tool`).
 pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyhow::Result<()> {
     check_relay_url(relay_url)?;
+    if !dry_run {
+        crate::migrate::from_legacy_install();
+    }
     let tools = all_tools();
-    let detected = detected(&tools);
-    if detected.is_empty() {
+    let present = detected(&tools);
+    if present.is_empty() {
         println!("No AI tools detected on this machine.");
         return Ok(());
     }
 
-    let chosen = choose(&detected, selected)?;
+    let chosen = choose(&present, selected)?;
     if chosen.is_empty() {
         println!("Nothing selected.");
         return Ok(());
@@ -128,12 +136,12 @@ pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyho
 pub fn wire_all_detected(relay_url: &str) -> anyhow::Result<()> {
     check_relay_url(relay_url)?;
     let tools = all_tools();
-    let detected = detected(&tools);
-    if detected.is_empty() {
+    let present = detected(&tools);
+    if present.is_empty() {
         println!("No AI tools detected — the relay will run, but nothing is wired to it.");
         return Ok(());
     }
-    for t in detected {
+    for t in present {
         let change = t.install(relay_url, false)?;
         println!("{}{} : {}", crate::marker(false), t.name(), change.summary);
     }

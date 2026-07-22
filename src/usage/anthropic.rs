@@ -24,12 +24,21 @@ impl AnthropicParser {
                     if let Some(m) = msg.get("model").and_then(Value::as_str) {
                         self.model = Some(m.to_string());
                     }
+                    // Only overwrite what the event actually carries, exactly like the
+                    // `message_delta` arm below: an absent field means "not stated here", not
+                    // "zero" — assigning the `and_then` result outright would wipe a count
+                    // already read if a second `message_start` ever came through.
                     if let Some(u) = msg.get("usage") {
-                        self.input_tokens = u.get("input_tokens").and_then(Value::as_u64);
-                        self.cache_creation =
-                            u.get("cache_creation_input_tokens").and_then(Value::as_u64);
-                        self.cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64);
-                        self.output_tokens = u.get("output_tokens").and_then(Value::as_u64);
+                        for (field, slot) in [
+                            ("input_tokens", &mut self.input_tokens),
+                            ("output_tokens", &mut self.output_tokens),
+                            ("cache_creation_input_tokens", &mut self.cache_creation),
+                            ("cache_read_input_tokens", &mut self.cache_read),
+                        ] {
+                            if let Some(v) = u.get(field).and_then(Value::as_u64) {
+                                *slot = Some(v);
+                            }
+                        }
                     }
                 }
             }

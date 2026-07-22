@@ -50,7 +50,10 @@ impl ServiceManager for RunKey {
         if dry_run {
             return Ok(format!("reg {} + remove {}", args.join(" "), vbs.display()));
         }
-        run("reg", &args)?;
+        // `reg delete` exits non-zero when the value isn't there, which is not a failure for us:
+        // uninstalling something already absent is the outcome we wanted. Ignoring it also keeps
+        // the launcher cleanup below reachable — same choice as the macOS and Linux backends.
+        let _ = run("reg", &args);
         std::fs::remove_file(&vbs).ok(); // the launcher is removed along with the startup entry
         Ok(format!("startup entry '{VALUE}' removed"))
     }

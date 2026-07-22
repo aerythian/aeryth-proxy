@@ -22,6 +22,7 @@ pub mod usage;
 
 pub mod cli;
 pub mod install;
+pub mod migrate;
 pub mod service;
 pub mod setup;
 pub mod supervisor;

@@ -46,6 +46,7 @@ src/
   tee.rs             Duplicates the response stream: each chunk → the client + the usage reader.
   ingest.rs          Delivery to the server: bounded queue + background worker (producer-consumer), fail-open.
   setup.rs           `aeryth setup <key>`: the entire OSS install in one command.
+  migrate.rs         Takes over an install left by the relay's former name (`aery`). No-op otherwise.
   supervisor.rs      The watchdog: restarts the relay if it crashes or freezes. Pure std, zero dependencies.
 
   server/

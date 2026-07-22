@@ -1,6 +1,6 @@
 # Security
 
-> aery-proxy runs **on your machine**, sits in the path of your requests to AI providers, and reads your API key to forward them. So let's be clear about what it does, what it doesn't do, and what still needs hardening. Design: [ARCHITECTURE.md](ARCHITECTURE.md). Settings and the token format: [CONFIGURATION.md](CONFIGURATION.md).
+> aeryth-proxy runs **on your machine**, sits in the path of your requests to AI providers, and reads your API key to forward them. So let's be clear about what it does, what it doesn't do, and what still needs hardening. Design: [ARCHITECTURE.md](ARCHITECTURE.md). Settings and the token format: [CONFIGURATION.md](CONFIGURATION.md).
 
 ---
 
@@ -60,7 +60,7 @@ The relay listens on `127.0.0.1` (the loopback interface). It is **not** exposed
 - attempt to read the secrets the relay writes to disk;
 - attempt to read the arguments of the commands you run.
 
-### 3. A malicious `aery setup` token
+### 3. A malicious `aeryth setup` token
 
 Installation uses a token provided by the dashboard. This token encodes **two things**: the URL to send measurements to, and the secret to authenticate with it. We treat this token as **untrusted input**: if someone hands you a fake token, it must **not** be able to hijack the relay into sending your metadata **in the clear**, nor use it to reach, over `http://`, services internal to your machine or network (SSRF — including cloud metadata addresses like `169.254.169.254`).
 
@@ -85,9 +85,9 @@ All the protections below **exist in the code today**.
 
 ### Around the token and the ingestion secret
 
-- **TLS validation of the ingestion URL (anti-plaintext-exfiltration, anti-SSRF over `http://`).** The URL embedded in the token is validated **twice** — once at `aery setup` time before being written to disk, **and** on every config load — with the same TLS requirement as the upstream. An `http://` URL to a remote host (or to a cloud metadata address…) is rejected at write time, and ignored at load time (ingestion is then simply disabled, with a warning logged). (`src/config.rs`, functions `write_ingest` and `Config::load`) — *the restriction is on TLS, not on a host allowlist: see [residual risks](#known-residual-risks).*
-- **Token read outside the command line.** The token doesn't **need** to be typed as an argument (where it would linger in shell history and be visible to other processes). The relay reads it, in priority order, from standard input (`echo <token> | aery setup`), then from the `AERY_TOKEN` variable, and only as a last resort from an argument — in which case it **warns** that the token is now in your shell history. (`src/setup.rs`, function `resolve_token`)
-- **Config file restricted to the owner (Unix).** The `~/.aery/config.toml` file holds the ingestion secret; it's written with `0600` permissions (and the directory with `0700`) on Linux and macOS — readable only by your own account. On Windows, the file inherits your user profile's ACLs. (`src/config.rs`, function `restrict_to_owner`)
+- **TLS validation of the ingestion URL (anti-plaintext-exfiltration, anti-SSRF over `http://`).** The URL embedded in the token is validated **twice** — once at `aeryth setup` time before being written to disk, **and** on every config load — with the same TLS requirement as the upstream. An `http://` URL to a remote host (or to a cloud metadata address…) is rejected at write time, and ignored at load time (ingestion is then simply disabled, with a warning logged). (`src/config.rs`, functions `write_ingest` and `Config::load`) — *the restriction is on TLS, not on a host allowlist: see [residual risks](#known-residual-risks).*
+- **Token read outside the command line.** The token doesn't **need** to be typed as an argument (where it would linger in shell history and be visible to other processes). The relay reads it, in priority order, from standard input (`echo <token> | aeryth setup`), then from the `AERYTH_TOKEN` variable, and only as a last resort from an argument — in which case it **warns** that the token is now in your shell history. (`src/setup.rs`, function `resolve_token`)
+- **Config file restricted to the owner (Unix).** The `~/.aeryth/config.toml` file holds the ingestion secret; it's written with `0600` permissions (and the directory with `0700`) on Linux and macOS — readable only by your own account. On Windows, the file inherits your user profile's ACLs. (`src/config.rs`, function `restrict_to_owner`)
 
 ### Around robustness (never break your tools, never bring down your machine)
 
@@ -141,11 +141,11 @@ We'd rather be upfront about what's **not** yet in place. None of these points a
 
 If you think you've found a vulnerability, **please don't open a public issue**. We follow responsible disclosure.
 
-Email us at **security@aery.dev** *(contact address to be confirmed)* with, if possible:
+Email us at **security@aeryth.dev** *(contact address to be confirmed)* with, if possible:
 
 - a description of the issue and its impact;
 - steps to reproduce it (or a minimal example);
-- the affected relay version (`aery --version`, or the commit);
+- the affected relay version (`aeryth --version`, or the commit);
 - your environment (OS, tools connected).
 
 What we commit to:

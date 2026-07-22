@@ -1,18 +1,18 @@
 [package]
-name = "aery-proxy"
+name = "aeryth-proxy"
 version = "0.1.0"
 edition = "2021"
-description = "Aery — relais open source qui mesure la consommation des IA (metadata only)."
+description = "Aeryth — relais open source qui mesure la consommation des IA (metadata only)."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/aerythian/aery-proxy"
+repository = "https://github.com/aerythian/aeryth-proxy"
 readme = "README.md"
 keywords = ["ai", "llm", "proxy", "observability", "tokens"]
 categories = ["command-line-utilities", "web-programming"]
 
-# Le binaire s'appelle `aery` (pas `aery-proxy`, le nom du paquet) : c'est la commande que tape
-# l'utilisateur partout dans la doc. `cargo install` posera donc un exécutable `aery`.
+# Le binaire s'appelle `aeryth` (pas `aeryth-proxy`, le nom du paquet) : c'est la commande que tape
+# l'utilisateur partout dans la doc. `cargo install` posera donc un exécutable `aeryth`.
 [[bin]]
-name = "aery"
+name = "aeryth"
 path = "src/main.rs"
 
 [dependencies]

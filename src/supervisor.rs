@@ -128,7 +128,7 @@ fn port_alive(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
 }
 
-/// Launches the relay (`aery run`) as a child process — WITHOUT a window on Windows.
+/// Launches the relay (`aeryth run`) as a child process — WITHOUT a window on Windows.
 fn spawn_relay(exe: &Path) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.arg("run");

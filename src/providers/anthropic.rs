@@ -5,7 +5,7 @@ use crate::usage::anthropic::AnthropicParser;
 use crate::usage::UsageParser;
 
 pub struct Anthropic {
-    /// Upstream base URL, configurable (defaults to `https://api.anthropic.com`, overridden in dev via `AERY_UPSTREAM`).
+    /// Upstream base URL, configurable (defaults to `https://api.anthropic.com`, overridden in dev via `AERYTH_UPSTREAM`).
     base: String,
 }
 

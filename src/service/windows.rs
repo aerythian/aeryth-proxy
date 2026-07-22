@@ -2,7 +2,7 @@
 //! Standard mechanism, **no elevation required** (we only write to OUR OWN Registry hive),
 //! triggered on every logon. (A scheduled `ONLOGON` task would often require admin rights.)
 //!
-//! Subtlety: `aery-proxy` is a **console** binary, so launching it directly would pop up a
+//! Subtlety: `aeryth-proxy` is a **console** binary, so launching it directly would pop up a
 //! terminal window on every logon. To run "like a service" (invisibly), the Run key points to
 //! `wscript.exe` — a **console-less** host — which executes a small `.vbs` script that launches
 //! the relay with window style 0 (hidden). No window, no flash, no admin required.
@@ -14,7 +14,7 @@ use anyhow::Context;
 use super::{current_exe, run, ServiceManager, ServiceStatus};
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE: &str = "AeryRelay";
+const VALUE: &str = "AerythRelay";
 
 pub struct RunKey;
 
@@ -48,11 +48,7 @@ impl ServiceManager for RunKey {
         let vbs = launcher_path();
         let args = ["delete", RUN_KEY, "/v", VALUE, "/f"];
         if dry_run {
-            return Ok(format!(
-                "reg {} + remove {}",
-                args.join(" "),
-                vbs.display()
-            ));
+            return Ok(format!("reg {} + remove {}", args.join(" "), vbs.display()));
         }
         run("reg", &args)?;
         std::fs::remove_file(&vbs).ok(); // the launcher is removed along with the startup entry
@@ -72,7 +68,7 @@ impl ServiceManager for RunKey {
     }
 }
 
-/// The windowless launcher lives next to the config file: `~/.aery/launch-hidden.vbs`.
+/// The windowless launcher lives next to the config file: `~/.aeryth/launch-hidden.vbs`.
 fn launcher_path() -> PathBuf {
     crate::config::config_path()
         .parent()
@@ -89,7 +85,7 @@ fn launcher_path() -> PathBuf {
 /// on screen.
 fn write_launcher(path: &Path, exe: &Path) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).context("failed to create the ~/.aery directory")?;
+        std::fs::create_dir_all(dir).context("failed to create the ~/.aeryth directory")?;
     }
     // In a VBScript string, a literal quote is written as `""`. We ESCAPE the exe path
     // (otherwise a `"` in the path would break the string and inject VBScript that runs at logon).
@@ -111,7 +107,10 @@ mod tests {
 
     #[test]
     fn escapes_quotes_in_path() {
-        assert_eq!(vbs_escape(r"C:\Users\x\aery.exe"), r"C:\Users\x\aery.exe");
+        assert_eq!(
+            vbs_escape(r"C:\Users\x\aeryth.exe"),
+            r"C:\Users\x\aeryth.exe"
+        );
         // a (crafted) path containing a quote is neutralized (doubled up), not injected
         assert_eq!(vbs_escape("C:\\x\".exe"), "C:\\x\"\".exe");
     }

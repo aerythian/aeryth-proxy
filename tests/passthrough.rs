@@ -3,8 +3,8 @@
 //! metric is parsed and delivered to ingestion (fake server) via the queue + worker.
 //! No external network calls, no API keys required.
 
-use aery_proxy::config::Config;
-use aery_proxy::{build_router, AppState};
+use aeryth_proxy::config::Config;
+use aeryth_proxy::{build_router, AppState};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Request, StatusCode};

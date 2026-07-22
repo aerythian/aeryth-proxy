@@ -1,12 +1,12 @@
 //! Tracks what the installer changed, so it can be undone exactly (reversibility).
-//! File `<home>/.aery/state.json`: `"<tool>.<key>"` -> previous value
+//! File `<home>/.aeryth/state.json`: `"<tool>.<key>"` -> previous value
 //! (string = previous value, `null` = the key did not exist before).
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 fn path(home: &Path) -> PathBuf {
-    home.join(".aery").join("state.json")
+    home.join(".aeryth").join("state.json")
 }
 
 fn load(home: &Path) -> Map<String, Value> {
@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn record_and_take_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!("aery-state-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("aeryth-state-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
 
         // a previous value is restored, then forgotten

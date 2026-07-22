@@ -1,4 +1,4 @@
-# Contributing to aery-proxy
+# Contributing to aeryth-proxy
 
 Thanks for wanting to help. This relay is small, readable, and held to a high bar: one module = one responsibility, zero `unsafe`, and one non-negotiable rule — **never block the user's traffic**. This document covers how to set up the project, the standard we hold code to, and how to propose a change.
 
@@ -17,19 +17,19 @@ CI runs on the `stable` toolchain. Stick with it: nightly isn't needed.
 ## Setting up the project
 
 ```bash
-git clone https://github.com/aerythian/aery-proxy
-cd aery-proxy
-cargo build          # compile le binaire `aery` (target/debug/aery)
+git clone https://github.com/aerythian/aeryth-proxy
+cd aeryth-proxy
+cargo build          # compile le binaire `aeryth` (target/debug/aeryth)
 ```
 
-The package is called `aery-proxy` but the binary is called **`aery`** — that's the command used everywhere in the docs. To run it in dev:
+The package is called `aeryth-proxy` but the binary is called **`aeryth`** — that's the command used everywhere in the docs. To run it in dev:
 
 ```bash
 cargo run -- run            # starts the relay (listens on 127.0.0.1:8080)
 cargo run -- status         # lists detected AI tools
 ```
 
-(The `--` separates `cargo`'s arguments from `aery`'s.)
+(The `--` separates `cargo`'s arguments from `aeryth`'s.)
 
 ---
 

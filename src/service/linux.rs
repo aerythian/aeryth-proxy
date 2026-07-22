@@ -3,7 +3,7 @@
 use super::{current_exe, run, ServiceManager, ServiceStatus};
 use std::path::PathBuf;
 
-const UNIT: &str = "aery-relay.service";
+const UNIT: &str = "aeryth-relay.service";
 
 pub struct SystemdUser;
 
@@ -31,7 +31,7 @@ impl ServiceManager for SystemdUser {
             ));
         }
         let unit = format!(
-            "[Unit]\nDescription=Aery relay\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart={} supervise\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=Aeryth relay\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart={} supervise\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
             exe.display()
         );
         if let Some(dir) = path.parent() {

@@ -6,9 +6,9 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
-    name = "aery",
+    name = "aeryth",
     version,
-    about = "Aery relay — measures the usage of your AI tools"
+    about = "Aeryth relay — measures the usage of your AI tools"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -25,8 +25,8 @@ pub enum Command {
     /// Installs everything in one command using the dashboard key: writes the config, connects
     /// detected tools, enables auto-start, and starts the relay.
     Setup {
-        /// The dashboard key (starts with `aery_`). Prefer passing it via
-        /// standard input (`… | aery setup`) or the `AERY_TOKEN` env var — a plain argument stays
+        /// The dashboard key (starts with `aeryth_`). Prefer passing it via
+        /// standard input (`… | aeryth setup`) or the `AERYTH_TOKEN` env var — a plain argument stays
         /// in shell history and is visible to other processes.
         key: Option<String>,
     },

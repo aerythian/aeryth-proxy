@@ -12,7 +12,7 @@ Three providers are implemented and tested today:
 
 | Provider | `id` | APIs covered | Upstream base | Configurable base? |
 |---|---|---|---|---|
-| Anthropic (Claude) | `anthropic` | Messages | `https://api.anthropic.com` | **Yes** (`AERY_UPSTREAM`) |
+| Anthropic (Claude) | `anthropic` | Messages | `https://api.anthropic.com` | **Yes** (`AERYTH_UPSTREAM`) |
 | OpenAI | `openai` | Chat Completions **and** Responses | `https://api.openai.com` | No (hardcoded) |
 | Google Gemini | `gemini` | Generative Language (`generateContent`) | `https://generativelanguage.googleapis.com` | No (hardcoded) |
 
@@ -35,7 +35,7 @@ Routing looks at two things: the host (the `Host` header) and the request path (
 - the host contains `anthropic`, **or**
 - the path starts with `/v1/messages`.
 
-This is the only provider whose upstream base is **configurable**: it defaults to `https://api.anthropic.com`, but can be overridden via `AERY_UPSTREAM` (handy in dev and for tests, where you point it at a fake server). Anthropic is also the relay's "default" upstream in terms of config — see [ARCHITECTURE.md](ARCHITECTURE.md).
+This is the only provider whose upstream base is **configurable**: it defaults to `https://api.anthropic.com`, but can be overridden via `AERYTH_UPSTREAM` (handy in dev and for tests, where you point it at a fake server). Anthropic is also the relay's "default" upstream in terms of config — see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 **Usage parsing** — `src/usage/anthropic.rs`. The parser detects the format on its own from the first meaningful byte: a `{` → a single JSON object (non-streaming); anything else → an SSE stream. A leading UTF-8 BOM, if present, is stripped so it doesn't throw off this detection.
 
@@ -421,6 +421,6 @@ On the routing side, add a test in `src/providers/<x>.rs` (confirming your `matc
 
 ## 6. Known limitations
 
-- **No override for the OpenAI and Gemini bases.** Their upstream is hardcoded (the `UPSTREAM_BASE` constant). Only Anthropic accepts `AERY_UPSTREAM`. The practical consequence: you **can't** redirect OpenAI or Gemini to a fake server for an end-to-end test (the way we do for Anthropic in `tests/passthrough.rs`). Their parsers and routing are still tested in isolation, but the full "request → relay → fake upstream → measurement" path is currently only covered for Anthropic.
+- **No override for the OpenAI and Gemini bases.** Their upstream is hardcoded (the `UPSTREAM_BASE` constant). Only Anthropic accepts `AERYTH_UPSTREAM`. The practical consequence: you **can't** redirect OpenAI or Gemini to a fake server for an end-to-end test (the way we do for Anthropic in `tests/passthrough.rs`). Their parsers and routing are still tested in isolation, but the full "request → relay → fake upstream → measurement" path is currently only covered for Anthropic.
 - **OpenAI streaming needs a client-side option.** In Chat Completions, without `stream_options.include_usage = true` in the tool's request, the response carries no usage data at all: the relay then has nothing to measure. This isn't a shortcoming of the relay — it's how the OpenAI API behaves.
 - **Upstream compression is decompressed for parsing.** The relay strips the client's `accept-encoding` (`src/forward.rs`); reqwest then negotiates compression on its own (the client is built with `gzip`/`brotli`/`deflate` in `src/lib.rs`) and **decompresses** the response, so the parser always reads plain text. reqwest also strips `content-encoding`/`content-length`, so the client receives a decompressed, consistent response. This is an implementation detail, not a setting — there's nothing to configure per provider.

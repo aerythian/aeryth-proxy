@@ -1,4 +1,4 @@
-//! Codex adapter: wires in via an `aery` provider in `~/.codex/config.toml`.
+//! Codex adapter: wires in via an `aeryth` provider in `~/.codex/config.toml`.
 //! Follows the `model_providers.<id>` schema documented by Codex. The TOML is edited
 //! with `toml_edit` (existing comments and formatting are preserved).
 //! Note: still needs to be confirmed on a machine with a real Codex install.
@@ -8,7 +8,7 @@ use super::{which, Change, Tool, Wired};
 use std::path::{Path, PathBuf};
 use toml_edit::{value, DocumentMut};
 
-const PROVIDER: &str = "aery";
+const PROVIDER: &str = "aeryth";
 
 pub struct Codex {
     home: PathBuf,
@@ -86,7 +86,7 @@ impl Tool for Codex {
         state::record(&self.home, self.id(), "model_provider", prev.as_deref())?;
 
         let mut doc = self.read()?;
-        doc["model_providers"][PROVIDER]["name"] = value("Aery relay");
+        doc["model_providers"][PROVIDER]["name"] = value("Aeryth relay");
         doc["model_providers"][PROVIDER]["base_url"] = value(relay_url);
         doc["model_providers"][PROVIDER]["wire_api"] = value("chat");
         doc["model_provider"] = value(PROVIDER);
@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn install_preserves_settings_and_is_reversible() {
-        let tmp = std::env::temp_dir().join(format!("aery-codex-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("aeryth-codex-{}", std::process::id()));
         let dir = tmp.join(".codex");
         std::fs::create_dir_all(&dir).unwrap();
         // existing config: one setting to preserve + one active provider to restore
@@ -148,14 +148,14 @@ mod tests {
         assert!(tool.detect());
         assert!(matches!(tool.wired(), Wired::Off));
 
-        // install: aery provider written, model_provider switched over, everything else preserved
+        // install: aeryth provider written, model_provider switched over, everything else preserved
         tool.install("http://127.0.0.1:8080", false).unwrap();
         let doc = tool.read().unwrap();
         assert_eq!(
             doc["model_providers"][PROVIDER]["base_url"].as_str(),
             Some("http://127.0.0.1:8080")
         );
-        assert_eq!(doc["model_provider"].as_str(), Some("aery"));
+        assert_eq!(doc["model_provider"].as_str(), Some("aeryth"));
         assert_eq!(doc["model"].as_str(), Some("o3"));
         assert!(matches!(tool.wired(), Wired::On(_)));
 
@@ -166,7 +166,7 @@ mod tests {
             doc.get("model_providers")
                 .and_then(|p| p.get(PROVIDER))
                 .is_none(),
-            "the aery provider should be removed"
+            "the aeryth provider should be removed"
         );
         assert_eq!(doc["model_provider"].as_str(), Some("openai"));
         assert_eq!(doc["model"].as_str(), Some("o3"));

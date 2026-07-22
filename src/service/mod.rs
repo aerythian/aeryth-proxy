@@ -51,7 +51,7 @@ pub fn install(dry_run: bool) -> anyhow::Result<()> {
     let summary = m.install(dry_run)?;
     println!("{}{summary}", if dry_run { "[dry-run] " } else { "✓ " });
     if !dry_run {
-        println!("The relay will start at login. To launch it now: aery run");
+        println!("The relay will start at login. To launch it now: aeryth run");
     }
     Ok(())
 }

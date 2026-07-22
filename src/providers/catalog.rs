@@ -15,7 +15,7 @@ pub struct Catalog {
 impl Catalog {
     pub fn from_config(config: &Config) -> Self {
         // Order only matters if `matches` implementations overlap — here they're disjoint
-        // (by path / host). Anthropic keeps a configurable upstream (`AERY_UPSTREAM`, for dev/tests);
+        // (by path / host). Anthropic keeps a configurable upstream (`AERYTH_UPSTREAM`, for dev/tests);
         // OpenAI and Gemini have a fixed base URL.
         let providers: Vec<Box<dyn Provider>> = vec![
             Box::new(Anthropic::new(config.upstream.clone())),

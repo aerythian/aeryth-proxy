@@ -1,6 +1,6 @@
-# aery-proxy
+# aeryth-proxy
 
-Aery's **relay** (open source edition). A small program that runs **on your machine**.
+Aeryth's **relay** (open source edition). A small program that runs **on your machine**.
 It sits between your AI tools (Claude Code, Codex, OpenAI, Gemini) and the real providers,
 **measures what you consume** (token counts, model, provider) and sends those numbers to your
 dashboard. It **never reads the content of your prompts** — it only measures metadata.
@@ -27,72 +27,72 @@ Three guarantees, and they're backed by the code:
 Prerequisite: [Rust](https://rustup.rs).
 
 ```bash
-# Build the binary (it's called `aery`):
-cargo build --release          # binary: target/release/aery
+# Build the binary (it's called `aeryth`):
+cargo build --release          # binary: target/release/aeryth
 
 # …or install it into your PATH:
-cargo install --path .         # installs the `aery` command
+cargo install --path .         # installs the `aeryth` command
 ```
 
-> The package is called `aery-proxy` but the binary is called **`aery`** (that's the command you
+> The package is called `aeryth-proxy` but the binary is called **`aeryth`** (that's the command you
 > use throughout this doc).
 
 ## Get started in one command
 
-Once `aery` is installed, all you need is **your dashboard key** (it starts with
-`aery_`). This single command writes the config, wires up the detected AI tools, enables
+Once `aeryth` is installed, all you need is **your dashboard key** (it starts with
+`aeryth_`). This single command writes the config, wires up the detected AI tools, enables
 automatic startup, and launches the relay:
 
 ```bash
 # Best practice: pass the key on stdin (keeps it out of your shell history)
-echo "aery_xxxxx" | aery setup
+echo "aeryth_xxxxx" | aeryth setup
 
-# …or via the AERY_TOKEN environment variable
-AERY_TOKEN="aery_xxxxx" aery setup
+# …or via the AERYTH_TOKEN environment variable
+AERYTH_TOKEN="aeryth_xxxxx" aeryth setup
 ```
 
-> You **can** pass the key as an argument (`aery setup aery_xxxxx`), but it's not recommended: an
+> You **can** pass the key as an argument (`aeryth setup aeryth_xxxxx`), but it's not recommended: an
 > argument stays in your shell history and is visible to other processes. The relay warns you if you do.
 
 That's it. Run your AI tools as usual — your usage flows to the dashboard.
-To remove everything: `aery uninstall` then `aery service uninstall`.
+To remove everything: `aeryth uninstall` then `aeryth service uninstall`.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `aery run` | Runs the relay (default behavior). Listens on `127.0.0.1:8080`. |
-| `aery supervise` | Runs the relay under supervision and restarts it if it crashes or hangs. Runs in the foreground; Ctrl+C stops everything. |
-| `aery setup` | Does everything at once from the dashboard key: config, tool wiring, auto-start, launch. |
-| `aery install` | Wires your AI tools up to the relay (interactive prompt, or `--tool claude-code --tool codex`). |
-| `aery uninstall` | Unwires your tools and restores the prior state. |
-| `aery status` | Lists detected AI tools and which ones are wired up. |
-| `aery service install` | Enables automatic startup at login (in the background, no window, auto-restart, no admin rights needed). `aery service uninstall` removes it, `aery service status` shows its state. |
+| `aeryth run` | Runs the relay (default behavior). Listens on `127.0.0.1:8080`. |
+| `aeryth supervise` | Runs the relay under supervision and restarts it if it crashes or hangs. Runs in the foreground; Ctrl+C stops everything. |
+| `aeryth setup` | Does everything at once from the dashboard key: config, tool wiring, auto-start, launch. |
+| `aeryth install` | Wires your AI tools up to the relay (interactive prompt, or `--tool claude-code --tool codex`). |
+| `aeryth uninstall` | Unwires your tools and restores the prior state. |
+| `aeryth status` | Lists detected AI tools and which ones are wired up. |
+| `aeryth service install` | Enables automatic startup at login (in the background, no window, auto-restart, no admin rights needed). `aeryth service uninstall` removes it, `aeryth service status` shows its state. |
 
-`aery install` and `aery uninstall` accept `--dry-run`: they show the changes without writing anything.
+`aeryth install` and `aeryth uninstall` accept `--dry-run`: they show the changes without writing anything.
 Everything is **reversible** and **non-destructive** — your tools' existing config is preserved.
 
 The two tools wired up so far:
 
 - **Claude Code** — via `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`.
-- **Codex** — via an `aery` provider in `~/.codex/config.toml`.
+- **Codex** — via an `aeryth` provider in `~/.codex/config.toml`.
 
 ## Configuration
 
 The relay works out of the box with no configuration. To tune it, the precedence order is: default
-values, then the `~/.aery/config.toml` file, then environment variables (the last source wins).
+values, then the `~/.aeryth/config.toml` file, then environment variables (the last source wins).
 
 | Variable | Default | Role |
 |---|---|---|
 | `PROXY_PORT` | `8080` | The relay's listening port. |
-| `AERY_UPSTREAM` | `https://api.anthropic.com` | Default Anthropic upstream (mainly useful in development). OpenAI and Gemini have a fixed base. |
-| `AERY_INGEST_URL` / `AERY_INGEST_KEY` | — | Ingestion server and key. Normally set by `aery setup`. |
+| `AERYTH_UPSTREAM` | `https://api.anthropic.com` | Default Anthropic upstream (mainly useful in development). OpenAI and Gemini have a fixed base. |
+| `AERYTH_INGEST_URL` / `AERYTH_INGEST_KEY` | — | Ingestion server and key. Normally set by `aeryth setup`. |
 | `RUST_LOG` | `info` | Log verbosity. |
 
-The same setting name is accepted in `~/.aery/config.toml` without the prefix: `port`, `upstream`,
+The same setting name is accepted in `~/.aeryth/config.toml` without the prefix: `port`, `upstream`,
 `ingest_url`, `ingest_key`.
 
-If sending to the server isn't configured (no `AERY_INGEST_URL`), the relay still works: it simply
+If sending to the server isn't configured (no `AERYTH_INGEST_URL`), the relay still works: it simply
 **logs** the measurements. An insecure upstream or ingestion URL (http to a remote host) is rejected:
 for the upstream this fails startup, while for ingestion it's simply disabled.
 

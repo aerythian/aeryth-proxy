@@ -1,4 +1,4 @@
-# Relay Architecture (aery-proxy)
+# Relay Architecture (aeryth-proxy)
 
 > How it works **on the inside**, for contributors. This is the design document for the open-source relay: the module boundaries, what each piece is responsible for, the lifecycle of a request, and the invariants to respect when touching the code.
 >
@@ -38,14 +38,14 @@ src/
   lib.rs             The assembly point: AppState, the HTTP client, build_router/run (re-exported).
   main.rs            Thin binary: reads the CLI and routes to run / supervise / setup / install / uninstall / status / service.
   cli.rs             Command-line definition (clap).
-  config.rs          Settings: defaults < ~/.aery/config.toml file < environment variables. TLS guardrails.
+  config.rs          Settings: defaults < ~/.aeryth/config.toml file < environment variables. TLS guardrails.
   error.rs           The error type (thiserror) and its conversion into an HTTP response (fail-open).
   telemetry.rs       Logging (tracing + RUST_LOG), with no secrets whatsoever.
   event.rs           UsageEvent: the exact shape sent to the server (the contract, in camelCase).
   forward.rs         Upstream call (reqwest): sends the request, returns the response as a stream.
   tee.rs             Duplicates the response stream: each chunk → the client + the usage reader.
   ingest.rs          Delivery to the server: bounded queue + background worker (producer-consumer), fail-open.
-  setup.rs           `aery setup <key>`: the entire OSS install in one command.
+  setup.rs           `aeryth setup <key>`: the entire OSS install in one command.
   supervisor.rs      The watchdog: restarts the relay if it crashes or freezes. Pure std, zero dependencies.
 
   server/
@@ -65,15 +65,15 @@ src/
     openai.rs        OpenAI reader (Chat + Responses, SSE + JSON).
     google.rs        Gemini reader (SSE alt=sse + JSON array + non-streaming JSON).
 
-  install/           `aery install`: wiring tools up to the relay (Strategy per tool).
+  install/           `aeryth install`: wiring tools up to the relay (Strategy per tool).
     mod.rs           The Tool trait + the registry (all_tools) + the commands (status/install/uninstall).
     claude_code.rs   Claude Code adapter (env.ANTHROPIC_BASE_URL in ~/.claude/settings.json).
-    codex.rs         Codex adapter (`aery` provider in ~/.codex/config.toml, via toml_edit).
-    state.rs         Reversibility: records the prior state (~/.aery/state.json, Recorded enum).
+    codex.rs         Codex adapter (`aeryth` provider in ~/.codex/config.toml, via toml_edit).
+    state.rs         Reversibility: records the prior state (~/.aeryth/state.json, Recorded enum).
 
-  service/           `aery service`: auto-start on session login (Strategy per OS).
+  service/           `aeryth service`: auto-start on session login (Strategy per OS).
     mod.rs           The ServiceManager trait + the commands.
-    windows.rs       HKCU…\Run key → wscript + a hidden .vbs → launches `aery supervise`, no window, no admin rights.
+    windows.rs       HKCU…\Run key → wscript + a hidden .vbs → launches `aeryth supervise`, no window, no admin rights.
     macos.rs         LaunchAgent (RunAtLoad + KeepAlive).
     linux.rs         systemd user service (Restart=always).
 
@@ -93,7 +93,7 @@ tests/
 For each module: **what it does**, **what it doesn't do** (the SRP guardrail), **what it depends on**.
 
 ### `config`
-- **Does:** reads settings with a clear priority — defaults, overridden by the `~/.aery/config.toml` file, overridden by environment variables (`PROXY_PORT`, `AERY_UPSTREAM`, `AERY_INGEST_URL`, `AERY_INGEST_KEY`). Produces a `Config` (port, default upstream, ingestion URL and key). Also holds the TLS guardrails (`is_tls_safe`) and the config-writing logic used by `aery setup` (`write_ingest`).
+- **Does:** reads settings with a clear priority — defaults, overridden by the `~/.aeryth/config.toml` file, overridden by environment variables (`PROXY_PORT`, `AERYTH_UPSTREAM`, `AERYTH_INGEST_URL`, `AERYTH_INGEST_KEY`). Produces a `Config` (port, default upstream, ingestion URL and key). Also holds the TLS guardrails (`is_tls_safe`) and the config-writing logic used by `aeryth setup` (`write_ingest`).
 - **Does not:** contain any network logic; make any routing decisions.
 - **Depends on:** parsing libraries (`toml_edit`, `dirs`).
 
@@ -134,7 +134,7 @@ For each module: **what it does**, **what it doesn't do** (the SRP guardrail), *
 ### `event` + `ingest`
 - **`event` does:** defines `UsageEvent`, the exact shape sent to the server (camelCase fields via serde, matching the contract). A pure value, built from a `Usage` plus context (upstream host, source app, latency). In OSS, `toolStatus` is always `"unknown"` (no approved/shadow classification).
 - **`ingest` does:** takes `UsageEvent`s and **delivers them to the server without blocking the caller**. The handler (producer) drops events into a bounded queue (capacity 1024); a background worker (consumer) drains the queue and POSTs. Full queue or dead worker → the measurement is dropped (fail-open). Short timeout (5s), **no retries** in v1.
-- **Does not:** ever block the response path; compute cost (that's the server's job). If ingestion isn't configured (`AERY_INGEST_URL` unset), `Ingest` is `None` and the relay just logs the measurement.
+- **Does not:** ever block the response path; compute cost (that's the server's job). If ingestion isn't configured (`AERYTH_INGEST_URL` unset), `Ingest` is `None` and the relay just logs the measurement.
 - **Depends on:** `reqwest`, `config`, `event`.
 
 ### `telemetry`
@@ -146,16 +146,16 @@ For each module: **what it does**, **what it doesn't do** (the SRP guardrail), *
 - **Does not:** ever crash the server. An error becomes a clean response; the process keeps running.
 
 ### `supervisor` (reliability — outside the data path)
-- **Does:** launches the relay (`aery run`) as a **child process** and **restarts** it if it stops (crash, panic, failed *bind*) or stops responding (TCP probe on the port). Between restarts, a bounded exponential *backoff* (1s → 30s), reset once the relay has run healthily for long enough. This is what makes the relay "unkillable" on Windows **without admin rights** (details in §5).
+- **Does:** launches the relay (`aeryth run`) as a **child process** and **restarts** it if it stops (crash, panic, failed *bind*) or stops responding (TCP probe on the port). Between restarts, a bounded exponential *backoff* (1s → 30s), reset once the relay has run healthily for long enough. This is what makes the relay "unkillable" on Windows **without admin rights** (details in §5).
 - **Does not:** touch traffic in any way; it knows nothing about requests. **Pure std, zero dependencies** — the dumber it is, the more reliable it is.
 - **Depends on:** `config` (the port to probe). On Windows only, the `win32job` crate for the Job Object.
 
 ### `setup` (the one-command OSS onboarding flow)
-- **Does:** `aery setup <key>` chains everything together for the user — decoding the dashboard key (an `aery_…` token that base64url-encodes the ingestion URL and secret), writing `~/.aery/config.toml`, wiring up detected tools, enabling auto-start, and launching the relay.
-- **Does not:** do anything beyond orchestrating `config`, `install`, and `service`. The token is treated as **untrusted input**: it's preferably read from standard input (`echo <token> | aery setup`) or the `AERY_TOKEN` variable rather than as an argument (which lingers in shell history and is visible to other processes), and the ingestion URL it encodes is validated before being written.
+- **Does:** `aeryth setup <key>` chains everything together for the user — decoding the dashboard key (an `aeryth_…` token that base64url-encodes the ingestion URL and secret), writing `~/.aeryth/config.toml`, wiring up detected tools, enabling auto-start, and launching the relay.
+- **Does not:** do anything beyond orchestrating `config`, `install`, and `service`. The token is treated as **untrusted input**: it's preferably read from standard input (`echo <token> | aeryth setup`) or the `AERYTH_TOKEN` variable rather than as an argument (which lingers in shell history and is visible to other processes), and the ingestion URL it encodes is validated before being written.
 
 ### `install` and `service` (alongside the data path)
-- **`install` does:** wire up / unwire the machine's AI tools to the relay, **reversibly**. Same structure as the providers (Strategy + Registry): one adapter per tool (`claude_code`, `codex`), each able to detect itself, report whether it's wired up, and (un)wire itself. Claude Code goes through `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`; Codex through an `aery` provider (`model_providers.aery`) in `~/.codex/config.toml`. Reversibility is handled by `state.rs`, which records the prior state in `~/.aery/state.json` — `uninstall` restores the original config exactly.
+- **`install` does:** wire up / unwire the machine's AI tools to the relay, **reversibly**. Same structure as the providers (Strategy + Registry): one adapter per tool (`claude_code`, `codex`), each able to detect itself, report whether it's wired up, and (un)wire itself. Claude Code goes through `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`; Codex through an `aeryth` provider (`model_providers.aeryth`) in `~/.codex/config.toml`. Reversibility is handled by `state.rs`, which records the prior state in `~/.aeryth/state.json` — `uninstall` restores the original config exactly.
 - **`service` does:** register auto-start on session login, with one implementation per OS (Strategy): Run key (Windows), LaunchAgent (macOS), systemd user service (Linux). Always at the **user** level, never SYSTEM: the relay serves the user's local tools and reads THEIR config.
 
 ---
@@ -232,7 +232,7 @@ Every actor does **exactly one job**. The handler only chains them together — 
 
 The relay needs to survive crashes and freezes without anyone having to think about it, and ideally **without requiring admin rights**. That's `supervisor`'s job.
 
-`aery supervise` launches `aery run` as a child process and watches it in a loop. Two kinds of failure are covered:
+`aeryth supervise` launches `aeryth run` as a child process and watches it in a loop. Two kinds of failure are covered:
 
 | Failure | How it's detected | Reaction |
 |---|---|---|
@@ -247,9 +247,9 @@ A watchdog that dies abruptly can leave behind an orphaned child squatting on th
 
 ### Auto-start, per OS
 
-`aery service install` registers `aery supervise` to run at session login:
+`aeryth service install` registers `aeryth supervise` to run at session login:
 
-- **Windows** — a value (`AeryRelay`) in the `HKCU\…\Run` key (no elevation needed: it only writes to ITS OWN Registry hive). One subtlety: `aery` is a **console** binary, so launching it directly would pop up a terminal window every session. The Run key instead points at `wscript.exe` (a **console-less** host) which runs a small `~/.aery/launch-hidden.vbs` script that launches the relay (`aery supervise`) with window style 0 (hidden). No window, no flash, no admin rights.
+- **Windows** — a value (`AerythRelay`) in the `HKCU\…\Run` key (no elevation needed: it only writes to ITS OWN Registry hive). One subtlety: `aeryth` is a **console** binary, so launching it directly would pop up a terminal window every session. The Run key instead points at `wscript.exe` (a **console-less** host) which runs a small `~/.aeryth/launch-hidden.vbs` script that launches the relay (`aeryth supervise`) with window style 0 (hidden). No window, no flash, no admin rights.
 - **macOS** — a LaunchAgent (`RunAtLoad` + `KeepAlive`: launchd restarts it on its own).
 - **Linux** — a systemd user service (`Restart=always`).
 
@@ -340,11 +340,11 @@ The relay sees plaintext API keys pass through (it relays them upstream) and an 
 - **TLS required for any secret.** `is_tls_safe` accepts only `https://`, or `http://` to localhost (`localhost`, `127.0.0.1`, `::1`, allowed in dev/tests). The upstream, the ingestion URL, and the relay URL (at install time) are all checked; an unsafe URL is rejected (upstream, relay) or ignored (ingestion) rather than used. A key is never sent in plaintext to a remote host.
 - **No redirects followed.** The upstream client is configured to **never** follow a `3xx`. reqwest doesn't strip `x-api-key` on a cross-host hop: a hostile `3xx` could replay the request — plaintext key included — to a different host. The `3xx` response is relayed as-is to the client, which decides what to do with it.
 - **No blind forwarding.** A request that no provider recognizes is rejected (404), not sent to a default upstream.
-- **The `aery setup` token is treated as untrusted input.** The ingestion URL it encodes is validated before being written (otherwise a malicious token could make measurements POST to an arbitrary host — SSRF). It's also kept out of command-line arguments where possible (standard input or `AERY_TOKEN` instead).
+- **The `aeryth setup` token is treated as untrusted input.** The ingestion URL it encodes is validated before being written (otherwise a malicious token could make measurements POST to an arbitrary host — SSRF). It's also kept out of command-line arguments where possible (standard input or `AERYTH_TOKEN` instead).
 - **Memory bounds.** Request body (8 MB), reader buffer (16 MB), response streamed to the client (128 MB, anti-decompression-bomb). Plus timeouts (10s connect, 45s idle read) on the upstream client.
 - **No secrets in logs.** `telemetry` never logs a request body or a sensitive header.
 - **Config files restricted to the owner** (Unix: 0600/0700; Windows: ACLs inherited from the profile).
-- **Reversible install.** Every change to a tool is recorded and undone exactly by `aery uninstall`; `--dry-run` shows the changes without writing anything.
+- **Reversible install.** Every change to a tool is recorded and undone exactly by `aeryth uninstall`; `--dry-run` shows the changes without writing anything.
 - **No `unsafe` in our own code** (`#![forbid(unsafe_code)]`), including for the Windows Job Object (safe wrapper).
 
 ---

@@ -3,7 +3,7 @@
 use super::{current_exe, run, ServiceManager, ServiceStatus};
 use std::path::PathBuf;
 
-const LABEL: &str = "com.aery.relay";
+const LABEL: &str = "com.aeryth.relay";
 
 pub struct LaunchAgent;
 

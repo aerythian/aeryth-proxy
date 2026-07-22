@@ -1,5 +1,5 @@
-//! Settings: default values < `~/.aery/config.toml` file < environment variables.
-//! The file can be placed by the user (or, eventually, by `aery setup`); otherwise
+//! Settings: default values < `~/.aeryth/config.toml` file < environment variables.
+//! The file can be placed by the user (or, eventually, by `aeryth setup`); otherwise
 //! environment variables alone are sufficient.
 
 use std::env;
@@ -16,11 +16,11 @@ pub struct Config {
     pub ingest_key: Option<String>,
 }
 
-/// Location of the config file: `~/.aery/config.toml`.
+/// Location of the config file: `~/.aeryth/config.toml`.
 pub fn config_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_default()
-        .join(".aery")
+        .join(".aeryth")
         .join("config.toml")
 }
 
@@ -37,10 +37,10 @@ pub fn is_tls_safe(url: &str) -> bool {
     false
 }
 
-/// Writes (or updates) the ingestion credentials in `~/.aery/config.toml`, **preserving**
-/// any other settings already present (port, upstream). Used by `aery setup`.
+/// Writes (or updates) the ingestion credentials in `~/.aeryth/config.toml`, **preserving**
+/// any other settings already present (port, upstream). Used by `aeryth setup`.
 pub fn write_ingest(ingest_url: &str, ingest_key: &str) -> anyhow::Result<()> {
-    // The `aery setup` token is UNTRUSTED input: we validate the ingestion URL BEFORE
+    // The `aeryth setup` token is UNTRUSTED input: we validate the ingestion URL BEFORE
     // writing it (otherwise a malicious token could make us POST metrics to an arbitrary host — SSRF).
     anyhow::ensure!(
         is_tls_safe(ingest_url),
@@ -80,7 +80,7 @@ impl Config {
     /// Loads the config: defaults, overridden by the file, overridden by env variables.
     pub fn load() -> anyhow::Result<Self> {
         let file = FileConfig::read();
-        let upstream = env::var("AERY_UPSTREAM")
+        let upstream = env::var("AERYTH_UPSTREAM")
             .ok()
             .or(file.upstream)
             .unwrap_or_else(|| "https://api.anthropic.com".to_string());
@@ -92,7 +92,7 @@ impl Config {
         );
         // Defense in depth: an unsafe ingestion URL (hand-edited config) is ignored rather than
         // used — we never send metrics in plaintext to a remote host.
-        let ingest_url = env::var("AERY_INGEST_URL")
+        let ingest_url = env::var("AERYTH_INGEST_URL")
             .ok()
             .or(file.ingest_url)
             .filter(|u| {
@@ -110,7 +110,7 @@ impl Config {
                 .unwrap_or(8080),
             upstream,
             ingest_url,
-            ingest_key: env::var("AERY_INGEST_KEY").ok().or(file.ingest_key),
+            ingest_key: env::var("AERYTH_INGEST_KEY").ok().or(file.ingest_key),
         })
     }
 }
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn tls_safe_accepts_https_and_localhost() {
         assert!(is_tls_safe("https://api.anthropic.com"));
-        assert!(is_tls_safe("https://ingest.aery.com/v1/w/a/b/events"));
+        assert!(is_tls_safe("https://ingest.aeryth.dev/v1/w/a/b/events"));
         assert!(is_tls_safe("http://localhost:3000/x"));
         assert!(is_tls_safe("http://127.0.0.1:8080"));
     }

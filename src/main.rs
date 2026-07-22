@@ -1,9 +1,9 @@
-//! Binary entry point. The logic lives in the `aery_proxy` library; this file only routes
+//! Binary entry point. The logic lives in the `aeryth_proxy` library; this file only routes
 //! commands: launching the relay, supervising it, wiring up tools, or managing autostart.
 //! Only `run` needs the async runtime — everything else is synchronous.
 
-use aery_proxy::cli::{Cli, Command, ServiceAction};
-use aery_proxy::{config::Config, install, service, setup, supervisor, telemetry, AppState};
+use aeryth_proxy::cli::{Cli, Command, ServiceAction};
+use aeryth_proxy::{config::Config, install, service, setup, supervisor, telemetry, AppState};
 use clap::Parser;
 
 fn main() -> anyhow::Result<()> {
@@ -37,9 +37,9 @@ fn run_relay() -> anyhow::Result<()> {
         match &state.ingest {
             Some(_) => tracing::info!("server reporting: enabled"),
             None => tracing::info!(
-                "server reporting: disabled (AERY_INGEST_URL not set) — metrics logged only"
+                "server reporting: disabled (AERYTH_INGEST_URL not set) — metrics logged only"
             ),
         }
-        aery_proxy::run(state).await
+        aeryth_proxy::run(state).await
     })
 }

@@ -49,7 +49,7 @@ pub fn all_tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
-/// `aery status`: lists the detected tools and their wiring state.
+/// `aeryth status`: lists the detected tools and their wiring state.
 pub fn print_status() -> anyhow::Result<()> {
     println!("AI tools on this machine:\n");
     for t in all_tools() {
@@ -66,7 +66,7 @@ pub fn print_status() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `aery install`: wires the chosen tools (interactive selection if no `--tool`).
+/// `aeryth install`: wires the chosen tools (interactive selection if no `--tool`).
 pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::config::is_tls_safe(relay_url),
@@ -91,12 +91,12 @@ pub fn run_install(selected: &[String], relay_url: &str, dry_run: bool) -> anyho
     }
     if !dry_run {
         println!("\nDone. Launch your tools as usual — usage will show up on the dashboard.");
-        println!("To undo: aery uninstall");
+        println!("To undo: aeryth uninstall");
     }
     Ok(())
 }
 
-/// Wires ALL detected tools, without interactive selection (for `aery setup`).
+/// Wires ALL detected tools, without interactive selection (for `aeryth setup`).
 pub fn wire_all_detected(relay_url: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::config::is_tls_safe(relay_url),
@@ -115,7 +115,7 @@ pub fn wire_all_detected(relay_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `aery uninstall`: unwires the chosen tools (all wired ones if no `--tool`).
+/// `aeryth uninstall`: unwires the chosen tools (all wired ones if no `--tool`).
 pub fn run_uninstall(selected: &[String], dry_run: bool) -> anyhow::Result<()> {
     let tools = all_tools();
     let wired: Vec<&dyn Tool> = tools

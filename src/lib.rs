@@ -1,4 +1,4 @@
-//! Aery — the OSS relay (library crate).
+//! Aeryth — the OSS relay (library crate).
 //!
 //! All the logic lives here; the `main.rs` binary is just an entry point. This lib/bin
 //! split is the standard Rust layout: it makes the logic testable end to end (see
@@ -71,7 +71,7 @@ fn http_client() -> reqwest::Client {
         .pool_idle_timeout(Duration::from_secs(90))
         // Caps idle outbound connections kept per host (anti-amplification/exhaustion).
         .pool_max_idle_per_host(8)
-        .user_agent(concat!("aery-relay/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("aeryth-relay/", env!("CARGO_PKG_VERSION")))
         // Security: NEVER follow a redirect ourselves. reqwest only strips
         // Authorization/Cookie on a cross-host hop, NOT `x-api-key` (Anthropic's auth
         // header): a hostile 3xx would replay the request — API key in the clear — to
